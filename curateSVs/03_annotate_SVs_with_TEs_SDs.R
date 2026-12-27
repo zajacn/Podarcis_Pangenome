@@ -53,104 +53,92 @@ all_comb$LEN = abs(all_comb$ALTLEN - all_comb$REFLEN)
 
 # Annotation of DELETIONs for TEs and Repeats 
 
-cretensis_repeats = makeGRangesFromDataFrame(repeats[repeats$species == "rPodCre2.1",c(1,3,4,5,6,7)] %>% 
-                                             seqnames.field = "chromosome", 
+cretensis_repeats = makeGRangesFromDataFrame(repeats[grepl("rPodCre2.1",repeats$query),c(1,2,3,6,7)],
+                                             seqnames.field = "query", 
                                              start.field = "positioninquery_begin", 
                                              end.field = "positioninquery_end", 
                                              keep.extra.columns = TRUE)
 
 deletion = makeGRangesFromDataFrame(all_comb %>% 
                                        filter(SVTYPE == "DEL") %>% 
-                                       dplyr::select(1,2,4:17,25) %>% 
-                                       mutate(END = as.numeric(POS)+as.numeric(LEN)) %>% separate(CHROM, into = c("species", "haplotype", "chrom"), sep = "#") %>% dplyr::select(1,3,4:18,20), seqnames.field = "chrom", start.field = "POS", end.field = "END", keep.extra.columns = T)
+                                       dplyr::select(1,2,25) %>% 
+                                       mutate(END = as.numeric(POS)+as.numeric(LEN)), 
+                                    seqnames.field = "CHROM", 
+                                    start.field = "POS", 
+                                    end.field = "END", 
+                                    keep.extra.columns = T)
 
-hits = findOverlaps(deletion, cretensis_repeats)
-query_hits   <- deletion[queryHits(hits)]
-subject_hits <- cretensis_repeats[subjectHits(hits)]
+hits = findOverlaps(cretensis_repeats, deletion)
+query_hits   <- cretensis_repeats[queryHits(hits)]
+subject_hits <- deletion[subjectHits(hits)]
 overlaps <- pintersect(query_hits, subject_hits)
 result <- data.frame(
     query_seqname   = as.character(seqnames(query_hits)),
     query_start     = start(query_hits),
     query_end       = end(query_hits),
+    repeats = query_hits$repeat_class,
+    subrepeats = query_hits$repeat_subclass, 
     subject_seqname = as.character(seqnames(subject_hits)),
     subject_start   = start(subject_hits),
     subject_end     = end(subject_hits),
     overlap_start   = start(overlaps),
     overlap_end     = end(overlaps),
-    repeats = subject_hits$repeat_class,
-    subrepeats = subject_hits$repeat_subclass, 
     overlap_length  = width(overlaps)
 ) %>% unique()
-result$original_len = result$query_end - result$query_start
-result$length_of_TE = result$subject_end - result$subject_start
-result = setdiff(result, result[result$overlap_length/result$length_of_TE < 0.1 & result$overlap_length/result$original_len < 0.1 & result$overlap_length < 200,]) #filtering criterium
+result$length_of_TE = result$query_end - result$query_start
+result$len_deletion = result$subject_end - result$subject_start
+result$perc_TE = result$overlap_length*100/result$length_of_TE
+result$perc_deletion = result$overlap_length*100/result$len_deletion
+result = result[result$perc_deletion > 25 | result$perc_TE > 25,]
 deletions = merge(data.frame(deletion)[,c(1:4)], 
                  result, 
                  by.x = c("seqnames", "start", "end"), 
-                 by.y = c("query_seqname", "query_start", "query_end"), all.x = TRUE) %>% 
-  mutate(overlap_length = if_else(is.na(overlap_length), 0, as.numeric(overlap_length))) %>% 
-  group_by(seqnames, start, end, width) %>% 
-  slice_max(overlap_length)
+                 by.y = c("subject_seqname", "subject_start", "subject_end"), all.x = TRUE) %>% 
+  mutate(overlap_length = if_else(is.na(overlap_length), 0, as.numeric(overlap_length)))
 deletions = deletions %>% mutate(Category = 
                                  case_when(repeats %in% c("LTR","DNA","SINE","LINE", "PLE") ~ "Transposable Elements", 
                                            repeats %in% c("Satellite","Simple_repeat","Low_complexity","snRNA","tRNA","rRNA", "Unknown") ~ "Repeats", 
                                            is.na(repeats) ~ "Not TE or Repeat")) 
 write_delim(deletions, "../Species_Specific_Masking/transposable_elements_fasta/temp.DEL.filt.txt", delim  = "\t")
 # Annotation of INSERTIONs for TEs and Repeats - performed with blast
-TESINS = list.files("/home/zajac/Species_Specific_Masking/transposable_elements_fasta", pattern = "INS.", full.names = TRUE)[-1]
-insertions=NULL
-for (i in TESINS[-4]){
+insertions = NULL
+TESINS = list.files("/home/zajac/Species_Specific_Masking/transposable_elements_fasta", pattern = "INS.", full.names = TRUE)[c(-1,-5)]
+for (i in TESINS){
   df = fread(i, header = F)
-  df$subject_len = abs(df$V10 - df$V9) # calculate legnth of the transposable element overlap
-  df$query_len = abs(df$V8 - df$V7) # calculate length of the insertion overlap
-  df = df[,c(1:4,13:14)]
   setDT(df)
-  df[, c("X", "positioninquery_end") := tstrsplit(V2, "-", fixed = TRUE)] # get TE coordinates
-  df[, c("seqid", "positioninquery_begin") := tstrsplit(X, ":", fixed = TRUE)] # get TE coordinates
+  df[, c("CHROM", "POS", "ID", "LEN") := tstrsplit(V1, "zzz", fixed = TRUE)]
+  df[, c("seqid", "range") := tstrsplit(V2, ":", fixed = TRUE)]
+  df[, c("TE_start", "TE_end") := tstrsplit(range, "-", fixed = TRUE)]
   df[, c("species", "haplotype", "chromosome") := tstrsplit(seqid, "#", fixed = TRUE)] 
-  df[, c("file", "POS") := tstrsplit(V1, "_", fixed = TRUE)] # get insertion coordinates
-  df[, c("file", "CHROM") := tstrsplit(file, ":", fixed = TRUE)] # get insertion coordinates
-  df[, X := NULL]
-  df = df %>% filter(as.character(chromosome) == as.character(sapply(str_split(CHROM, "#"), .subset, 3))) # filter if mapped within the same chromosome
-  coln = colnames(all_comb)[grepl(unique(df$species), colnames(all_comb))][1]
-
-  df = merge(
-    merge(df, 
-          all_comb[all_comb[[coln]] == 1 & all_comb$SVTYPE == "INS",c(1,2,25)], 
-          by = c("CHROM", "POS"), 
-          all.y = TRUE) %>% 
-      filter(query_len/LEN < 3), # filter if any overlap between INS and TE is 3x greater than the length of the TE (allows for filtering matches for different INS at same positions)
-    all_comb[all_comb[[coln]] == 1 & all_comb$SVTYPE == "INS",c(1,2,25)], 
-    by = c("CHROM", "POS", "LEN"), 
-    all.y = TRUE)
+  df[, c("reference", "ref_hap", "ref_chr") := tstrsplit(CHROM, "#", fixed = TRUE)]
+  df = df[df$ref_chr == df$chromosome,]
+  df$TE_LEN = as.numeric(df$TE_end) - as.numeric(df$TE_start)
+  df$subject_len = abs(df$V10 - df$V9) 
+  df$query_len = abs(df$V8 - df$V7) 
+  df$perc_len_ins = (df$subject_len*100)/as.numeric(df$LEN)
+  df$perc_len_te = (df$query_len*100)/as.numeric(df$TE_LEN)
+  nrow(df)
+  df = df[df$V3 > 80,]
+  df = df[df$perc_len_ins > 25 | df$perc_len_te > 25,]
+  nrow(df)
+  species = unique(df$species)
+  df = df[,c("V1","V2","LEN", "TE_LEN", "subject_len", "query_len", "perc_len_ins", "perc_len_te", "CHROM", "ref_chr", "POS", "seqid", "TE_start", "TE_end")] 
   
-  df$species = if_else(is.na(df$species), sapply(str_split(coln, "_"), .subset, 3), df$species)
-  df$chromosome = if_else(is.na(df$chromosome), sapply(str_split(df$CHROM, "#"), .subset, 3), df$chromosome)
-  
+  coln = colnames(all_comb)[grepl(unique(species), colnames(all_comb))][1]
+  df = merge(all_comb[all_comb[[coln]] == 1 & all_comb$SVTYPE == "INS",c(1,2,19)], 
+             df,
+             by.x = c("CHROM", "POS", "ALTLEN"), 
+             by.y = c("CHROM", "POS", "LEN"),
+             all.x = TRUE)
+  sub_repeats = repeats[repeats$query %in% unique(df$seqid),]
+  df = merge(df, sub_repeats[,c(1,2,3,6,7)], by.x = c("seqid", "TE_start", "TE_end"), by.y = c("query", "positioninquery_begin", "positioninquery_end"), all.x = TRUE)
+  df$species = species
   insertions = rbind(insertions, df)
 }
-
-repeats = repeats %>% mutate(haplotype = as.character(haplotype), chromosome = as.character(chromosome), positioninquery_begin = as.character(positioninquery_begin), positioninquery_end = as.character(positioninquery_end))
-setDT(insertions)
-setDT(repeats)
-
-insertions[
-  repeats,
-  repeat_class := i.repeat_class,
-  on = .(species, haplotype, chromosome,
-         positioninquery_begin, positioninquery_end)
-]
-insertions = insertions[,-c("V1", "file", "V2")]
-insertions = insertions %>% 
-  mutate(V4 = if_else(is.na(V4),"0",as.character(V4) )) %>% 
-  mutate(V3 = if_else(is.na(V3),"0",as.character(V3) ))
-insertions$leninTE = as.numeric(insertions$V4)
-insertions$lennotinTE = as.numeric(insertions$LEN) - as.numeric(insertions$V4)
-
+insertions$leninTE = as.numeric(insertions$subject_len)
+insertions$lennotinTE = as.numeric(insertions$ALTLEN) - as.numeric(insertions$subject_len)
 insertions = unique(insertions)
-insertions = insertions  %>% group_by(CHROM, POS, LEN, species, chromosome) %>% slice_max(as.numeric(V4))  %>% data.frame()
-insertions = insertions %>% filter(lennotinTE > -5000) %>% mutate(repeat_class = if_else(repeat_class == "SINE?", "SINE", repeat_class)) 
-insertions$original_TE_LEN = if_else(!is.na(insertions$positioninquery_end), as.numeric(insertions$positioninquery_end) - as.numeric(insertions$positioninquery_begin), NA)
+insertions = insertions %>% mutate(repeat_class = if_else(repeat_class == "SINE?", "SINE", repeat_class)) 
 insertions = insertions %>% mutate(Category = 
                                      case_when(repeat_class %in% c("LTR","DNA","SINE","LINE", "PLE", "RC", "Retroposon") ~ "Transposable Elements", 
                                                repeat_class %in% c("Unknown","Satellite","Simple_repeat","Low_complexity","snRNA","tRNA","rRNA") ~ "Repeats", 

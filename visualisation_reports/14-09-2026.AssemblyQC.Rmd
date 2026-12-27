@@ -158,33 +158,39 @@ p1
 ## Quick summary stats
 
 ```{r, fig.height=5, fig.width=15, echo=FALSE, warning=FALSE, message=FALSE}
-merge(busco_results, quast %>% rownames_to_column("Genome"), by = "Genome") %>% 
-    dplyr::select(1,2,17,19) %>% 
-    reshape2::melt(id.vars = "Genome") %>% 
-    mutate(hap = sapply(str_split(Genome, "#"), .subset, 2)) %>% 
-    ggplot(aes(
-        variable, value,
-        fill = factor(Genome, levels = c(
-            "rPodBoc1#1", "rPodBoc1#2", "rPodVau1#2", "rPodVau1#1",
-            "rPodLio1#1", "rPodLio1#2", "rPodMur119#1", "rPodMur119#2",
-            "PodMur1#1", "rPodSic1#2", "rPodSic1#1", "rPodCre2.1#1",
-            "rPodCre2.1#2", "rPodErh1#2", "rPodErh1#1", "rPodGai1#2",
-            "rPodGai1#1", "rPodMel1#2", "rPodMel1#1", "rPodFil1#2",
-            "rPodFil1#1", "rPodRaf1#1", "rPodTil1#1", "rPodTil1#2",
-            "rPodLil1.2#1", "rPodPit1#2", "rPodPit1#1"
-        )),
-        colour = hap
-    )) +
+genome_levels <- c(
+    "rPodBoc1#1", "rPodBoc1#2", "rPodVau1#2", "rPodVau1#1",
+    "rPodLio1#1", "rPodLio1#2", "rPodMur119#1", "rPodMur119#2",
+    "PodMur1#1", "rPodSic1#2", "rPodSic1#1", "rPodCre2.1#1",
+    "rPodCre2.1#2", "rPodErh1#2", "rPodErh1#1", "rPodGai1#2",
+    "rPodGai1#1", "rPodMel1#2", "rPodMel1#1", "rPodFil1#2",
+    "rPodFil1#1", "rPodRaf1#1", "rPodTil1#1", "rPodTil1#2",
+    "rPodLil1.2#1", "rPodPit1#2", "rPodPit1#1"
+)
+
+pdf("../Figures/Summary_stats_assemblies.pdf", width = 10, height = 4)
+merge(busco_results, quast %>% rownames_to_column("Genome"), by = "Genome") %>%
+    dplyr::select(1, 2, 17, 19) %>%
+    reshape2::melt(id.vars = "Genome") %>%
+    mutate(hap = sapply(str_split(Genome, "#"), .subset, 2)) %>%
+    ggplot(aes(variable, value, fill = hap)) +
     facet_wrap(~variable, scales = "free") +
-    geom_point(shape = 21, size = 4, stroke = 1.2) +
-    scale_fill_manual(values = c(
+    geom_boxplot(outliers = FALSE,
+                 position = position_dodge(width = 0.75)) +
+    geom_beeswarm(aes(colour = factor(Genome, levels = genome_levels),
+                      group = hap),          # group by hap, not by Genome
+                  dodge.width = 0.75,        # same as the boxplot dodge
+                  cex = 2) +                 # adjust point spread to taste
+    labs(colour = "Genome") +
+    scale_colour_manual(values = c(
         rep("magenta2", 6), rep("green", 3), rep("yellow", 2),
         rep("brown", 7), rep("palegreen3", 3), rep("blue3", 5)
-    )) +
-    scale_colour_manual(values = c("1" = "black", "2" = "red")) +
+    )) + scale_fill_manual(values = c("1" = "black", "2" = "red")) +
     theme_bw() +
     theme(axis.text = element_text(size = 15), strip.text = element_text(size = 15)) +
-    labs(fill = "Lineage", colour = "Haplotype")
+    labs(fill = "Lineage", colour = "Haplotype") + labs(x = "", y = "")
+dev.off()
+
 ```
 
 # Synteny {.tabset}

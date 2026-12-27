@@ -4,21 +4,28 @@ library(dplyr)
 library(tidyverse)
 library(GenomicRanges)
 library(ggplot2)
-
+source("../scripts/functions.R")
+chrs_to_flip <- c("1","4","7","8","11","12")
 ## Load community to map
 
 chr_map = read.delim("/home/zajac/chromosome_sets/community.chr.map")
 
+sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
+smp = c(setNames(sample_data$clade,paste0(sample_data$MyName, "#1")), setNames(sample_data$clade,paste0(sample_data$MyName, "#2")))
+sample_data$clade = factor(sample_data$clade, levels = c("Balkan", "Muralis", "Siculus", "Iberian", "Sicilian-Maltese", "Western"))
+
+clade_colours = setNames(c("brown","green","yellow","magenta2","cyan4", "blue"), c("Balkan", "Muralis", "Siculus", "Iberian", "Sicilian-Maltese", "Western"))
+
 ##Load inversions
-invs = read.delim("../INVERSIONS/inversions.clustered.0.9proc.mapq.mapc.filtered.node_annotation.txt")
+invs = read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt")
 shared = invs[invs$is_singleton == "FALSE",] %>% 
-  dplyr::select("species_list","max_start","min_end","mean_length") %>% 
+  dplyr::select("chr" , "species_list","max_start","min_end","mean_length") %>% 
   separate(species_list, into = c("species", "haplotype"), sep = "#") %>%
-  dplyr::select(1,3,4,5) %>% 
+  dplyr::select(1,2,4,5,6) %>% 
   unique() %>% 
   pivot_wider(names_from = species, values_from = mean_length) %>% 
-  replace(is.na(.),0) %>% mutate(across(c(3:16), ~ if_else(. > 0, 1,0))) %>%
-  mutate(N = rowSums(.[3:16])) 
+  replace(is.na(.),0) %>% mutate(across(c(4:17), ~ if_else(. > 0, 1,0))) %>%
+  mutate(N = rowSums(.[4:17])) 
 
 invs$shared_between_species = ""
 invs[paste0(invs$max_start, "-", invs$min_end) %in% paste0(shared[shared$N >1,]$max_start,"-",shared[shared$N >1,]$min_end),]$shared_between_species = "Yes"
@@ -35,150 +42,27 @@ beds = lapply(beds, function(x){
 })
 beds = bind_rows(beds)
 
-##Load in the colinear disp node sharing across chromosomes
-all_noncolinear = NULL
-for (i in seq(0,18,1)){
-  df = read.delim(paste0("../PhyloTree/GenomicMosaicism/Disp.node.sharing.combined.50kb.community", i, ".colinear.csv"), sep = ",")
-  df  = df %>% 
-    separate(Compared_Path, into = c("Compared_genome", "Compared_hap", "Compared_chr"), sep = "#") %>% 
-    separate(Focal_Path, into = c("Focal_genome", "Focal_hap", "Focal_chr"), sep = "#")
-  df = df %>% 
-    group_by(Focal_genome, Focal_hap, Focal_chr,Chromosome_Window_Start, Chromosome_Window_End) %>% 
-    slice_max(as.numeric(Shared_pct), n = 1, with_ties = TRUE) %>% 
-    unique() %>% 
-    left_join(beds, by = c("Focal_genome", "Focal_hap", "Focal_chr"))
-  df = merge(df, sample_data[,c(3,16,17)], by.x = "Focal_genome", by.y = "MyName", all.x = TRUE) %>% unique()
-  df = merge(df, sample_data[,c(16,17)] %>% dplyr::rename("Compared_clade" = clade), by.x = "Compared_genome", by.y = "MyName", all.x = TRUE) %>% unique()
-  print(df[df$Shared_pct > 5,] %>% group_by(Focal_genome, Focal_hap, Focal_chr, Chromosome_Window_Start) %>% dplyr::summarise(n_distinct(Compared_genome)) %>% filter(`n_distinct(Compared_genome)` > 1) %>% nrow())
-  all_noncolinear = rbind(all_noncolinear,df)
-}
-all_noncolinear$clade = factor(all_noncolinear$clade, levels = rev(c("Iberian", "Muralis", "Siculus", "Sicilian-Maltese", "Western", "Balkan")))
-all_noncolinear$Compared_clade = factor(all_noncolinear$Compared_clade, levels = rev(c("Iberian", "Muralis", "Siculus", "Sicilian-Maltese", "Western", "Balkan")))
-all_noncolinear = all_noncolinear %>% mutate(queries = paste0(Focal_genome, "#", Focal_hap, "#", Focal_chr, ":", Chromosome_Window_Start, "-", Chromosome_Window_End)) 
-map = read.delim("/home/zajac/chromosome_sets/community.chr.map")
-all_noncolinear$community = map[match(all_noncolinear$Focal_chr, map$chromosome),]$community
-all_noncolinear$Focal_chr = factor(all_noncolinear$Focal_chr, levels = c(as.character(seq(1,18,1)), "Z"))
-
-#Filter is by how many species turned out to be similar to the focal species in each region:
-xx = all_noncolinear %>% 
-  group_by(Focal_genome, Focal_hap, Focal_chr,Chromosome_Window_Start, Chromosome_Window_End) %>% 
-  summarise(n_distinct(Compared_genome), n_distinct(Compared_clade))
-#Similarity to single genome
-single_entries = xx[xx$`n_distinct(Compared_genome)` == 1 & xx$`n_distinct(Compared_clade)` == 1,]
-single_entries_og = all_noncolinear[paste0(all_noncolinear$Focal_genome, "-", all_noncolinear$Focal_hap, "-", all_noncolinear$Focal_chr, "-", all_noncolinear$Chromosome_Window_Start, "-", all_noncolinear$Chromosome_Window_End) %in%  paste0(single_entries$Focal_genome, "-", single_entries$Focal_hap, "-", single_entries$Focal_chr, "-", single_entries$Chromosome_Window_Start, "-", single_entries$Chromosome_Window_End),]
-
-#Similarity to multiple genomes but from same clade
-single_clade = xx[xx$`n_distinct(Compared_genome)` > 1 & xx$`n_distinct(Compared_clade)` == 1,]
-single_clade_og = all_noncolinear[paste0(all_noncolinear$Focal_genome, "-", all_noncolinear$Focal_hap, "-", all_noncolinear$Focal_chr, "-", all_noncolinear$Chromosome_Window_Start, "-", all_noncolinear$Chromosome_Window_End) %in%  paste0(single_clade$Focal_genome, "-", single_clade$Focal_hap, "-", single_clade$Focal_chr, "-", single_clade$Chromosome_Window_Start, "-", single_clade$Chromosome_Window_End),]
-single_clade_og = single_clade_og %>% group_by(Focal_genome, Focal_hap, Focal_chr, Chromosome_Window_Start,Chromosome_Window_End) %>% slice_head(n=1) %>% ungroup()
-
-#Similarity to multiple genomes but from different clades
-multiple_entries = xx[xx$`n_distinct(Compared_genome)` > 1 & xx$`n_distinct(Compared_clade)` > 1,]
-multiple_entries_og = all_noncolinear[paste0(all_noncolinear$Focal_genome, "-", all_noncolinear$Focal_hap, "-", all_noncolinear$Focal_chr, "-", all_noncolinear$Chromosome_Window_Start, "-", all_noncolinear$Chromosome_Window_End) %in%  paste0(multiple_entries$Focal_genome, "-", multiple_entries$Focal_hap, "-", multiple_entries$Focal_chr, "-", multiple_entries$Chromosome_Window_Start, "-", multiple_entries$Chromosome_Window_End),]
-
-choose_mcr_first = multiple_entries_og[multiple_entries_og$Compared_genome == multiple_entries_og$Most_closely_related,]
-
-multiple_entries_og = multiple_entries_og[!paste0(multiple_entries_og$Focal_genome, "-", multiple_entries_og$Focal_hap, "-", multiple_entries_og$Focal_chr, "-", multiple_entries_og$Chromosome_Window_Start, "-", multiple_entries_og$Chromosome_Window_End) %in%  paste0(choose_mcr_first$Focal_genome, "-", choose_mcr_first$Focal_hap, "-", choose_mcr_first$Focal_chr, "-", choose_mcr_first$Chromosome_Window_Start, "-", choose_mcr_first$Chromosome_Window_End),]
-
-choose_same_clade = multiple_entries_og[multiple_entries_og$Compared_clade == multiple_entries_og$clade,]
-
-multiple_entries_og = multiple_entries_og[!paste0(multiple_entries_og$Focal_genome, "-", multiple_entries_og$Focal_hap, "-", multiple_entries_og$Focal_chr, "-", multiple_entries_og$Chromosome_Window_Start, "-", multiple_entries_og$Chromosome_Window_End) %in%  paste0(choose_same_clade$Focal_genome, "-", choose_same_clade$Focal_hap, "-", choose_same_clade$Focal_chr, "-", choose_same_clade$Chromosome_Window_Start, "-", choose_same_clade$Chromosome_Window_End),]
-
-multiple_entries_og = multiple_entries_og %>% group_by(Focal_genome, Focal_hap, Focal_chr, Chromosome_Window_Start,Chromosome_Window_End) %>% slice_head(n=1) %>% ungroup()
-
-##Bind all of this selection back into a single data frame
-all_noncolinear_modified = rbind(single_entries_og,single_clade_og,choose_mcr_first,choose_same_clade,multiple_entries_og)
-
-##ABB BAB test
-merge(all_noncolinear_modified[all_noncolinear_modified$Focal_genome == "rPodRaf1",] %>% 
-        group_by(Compared_genome) %>% 
-        summarise(windows = n_distinct(Focal_chr,Chromosome_Window_Start, Chromosome_Window_End)) %>% 
-        mutate(sum(windows)), 
-      all_noncolinear_modified[all_noncolinear_modified$Focal_genome == "rPodFil1",] %>% 
-        group_by(Compared_genome) %>% 
-        summarise(windows = n_distinct(Focal_chr,Chromosome_Window_Start, Chromosome_Window_End)) %>% 
-        mutate(sum(windows)), by = "Compared_genome") %>% 
-  mutate((`windows.x`/`sum(windows).x`)/(`windows.y`/`sum(windows).y`))  %>% 
-  mutate((`windows.y`/`sum(windows).y`)/(`windows.x`/`sum(windows).x`))
-
-
-#Check the values of Dinvestigate for the different regions coming from P.muralis and P.siculus
-dsuite_files = list.files("../SYRI/Dsuite/Dinvestigate_50kb/", pattern = "rPodRaf1")[grepl("_100_100.txt", list.files("../SYRI/Dsuite/Dinvestigate_50kb/", pattern = "rPodRaf1"))]
-trios=unique(gsub("_localFstats_community[0-9]+.Dinvestigate_100_100.txt", "", dsuite_files))
-dsuite_results = NULL
-for (i in trios){
-  files = dsuite_files[grepl(i, dsuite_files)]
-  tmp=NULL
-  for (x in files){
-    df2 = read.delim(paste0("../SYRI/Dsuite/Dinvestigate_50kb/",x))
-    tmp = rbind(tmp,df2)
-  }
-  dsuite_results[[i]] = tmp
-}
-dsuite_results = lapply(dsuite_results, function(x){ x$incretensis = paste0(x$chr,":", x$windowStart, "-", x$windowEnd); return(x)})
-
-
-all_disp = NULL
-for (x in all_noncolinear_modified[all_noncolinear_modified$Focal_genome == "rPodRaf1",]$queries){
-  chr=sapply(str_split(gsub(":", "#", x), "#"), .subset, 3)
-  community = chr_map[chr_map$chromosome == chr,]$community
-  cmd <- paste0("impg query -r ", x,
-                " -p ", paste0("../pggb_allcommunities/community",community, ".s5000.paf"),
-                "| grep rPodCre2.1")
-  result <- system(cmd, intern = TRUE)
-  if (length(result) == 0) {
-    next
-  } else if (length(result) == 1) {
-    result <- paste0(sapply(str_split(result, "\t"), .subset, 2), "-", sapply(str_split(result, "\t"), .subset, 3))
-    xm = data.frame(queries = x, incretensis= paste0("rPodCre2.1#1#",chr,":", result))
-  } else {
-    result <- paste0(sapply(str_split(result[1], "\t"), .subset, 2), "-",
-                     sapply(str_split(result[max(length(result))], "\t"), .subset, 3))
-    xm = data.frame(queries = x, incretensis= paste0("rPodCre2.1#1#",chr,":", result))}
-  all_disp = rbind(all_disp,xm)
-}
-dsuite_raffonei_check = merge(all_noncolinear_modified[all_noncolinear_modified$Focal_genome == "rPodRaf1",], all_disp, by = "queries", all.x = TRUE)
-
-
-dsuite_results_merged = lapply(dsuite_results, function(x){
-  x = makeGRangesFromDataFrame(x, seqnames.field = "chr", start.field = "windowStart", end.field = "windowEnd", keep.extra.columns = T)
-  df2gr = makeGRangesFromDataFrame(all_disp %>% separate(incretensis, into = c("seqnames", "q"), sep = ":") %>% separate(q, into = c("start", "end"), sep = "-"), keep.extra.columns = T)
-  hits = findOverlaps(x, df2gr)
-  query_hits   <- x[queryHits(hits)]
-  subject_hits <- df2gr[subjectHits(hits)]
-  overlaps <- pintersect(query_hits, subject_hits)
-  final = data.frame(data.frame(query_hits), data.frame(subject_hits)) 
-})
-
-#Plot
-dsuite_raffonei_check_fdm = lapply(dsuite_results_merged, function(x){ 
-  df = merge(dsuite_raffonei_check, x[,c(8,16)], by = "queries", all.x = TRUE)
-  return(df)})
-pdf("../Figures/Dsuite_f_dM_Raffonei.pdf", width = 6, height = 6)
-ggplot(bind_rows(dsuite_raffonei_check_fdm[c(1:3)], .id = "Comparison") %>% 
-         mutate(Comparison = if_else(Comparison %in% c("rPodFil1_rPodRaf1_PodMur1", "rPodFil1_rPodRaf1_rPodMur119"), 
-                                     "rPodFil1_rPodRaf1_Muralis", 
-                                     "rPodFil1_rPodRaf1_rPodSic1")), 
-       aes(Compared_clade, f_dM)) + 
-  geom_boxplot(outliers = F) + 
-  theme_bw() +
-  facet_grid2(Comparison~., scales = "free", strip = strip_themed(background_y = elem_list_rect(fill = c("green","yellow")))) 
-dev.off()
-
 #Because the all_noncolinear and colinear dataframe is windows of 50kb while the inversions are less than that I will calculate the similarity of raffonei to other species within inversion separately (recompute for precision)
-files_dispnodes_within_inv=list.files("../INVERSIONS/", pattern = "paf.dispnodes.colinear.csv", recursive = T, full.names = T)
+files_dispnodes_within_inv=list.files("../INVERSIONS/", pattern = "paf.dispnodes.csv", recursive = T, full.names = T)
 final = NULL
 for (x in files_dispnodes_within_inv){
+  species = sapply(str_split(sapply(str_split(x, "impg."), .subset, 2), "_"), .subset, 1)
   df = read.delim(x, sep = ",")
-  df = df[grepl("rPodRaf1", df$Focal_Path),] %>% slice_max(Shared_pct, with_ties = T)
-  final = rbind(final,df)
+  if (nrow(df[grepl(species, df$Focal_Path),]) > 0){
+    df = df[grepl(species, df$Focal_Path),] %>% mutate(Shared_pct = round(Shared_pct,0))
+    df = df %>% slice_max(Shared_pct, with_ties = T)
+    df$species = species
+    final = rbind(final,df) 
+  } else {
+    print(x)
+  }
 }
 final = final %>% 
   separate(Compared_Path, into = c("Compared_Path", "coordinates"), sep = ":") %>%  
   separate(Compared_Path, into = c("MyName", "Compared_Hap", "Compared_CHr"), sep = "#") %>% 
   left_join(sample_data[,c(16,17)]) %>% 
-  mutate(inv_ids = str_replace(str_replace(Focal_Path, ":", "_"), "-", "_")) %>% dplyr::select(13,8,12) 
-final = final %>% separate(inv_ids, into = c("species", "subject_start", "subject_end"), sep = "_")
+  mutate(inv_ids = str_replace(str_replace(Focal_Path, ":", "_"), "-", "_")) %>% dplyr::select(14,8,13,12) 
+final = final %>% separate(inv_ids, into = c("chr", "subject_start", "subject_end"), sep = "_")
 
 ##Load trees built from whole sequence alignments
 snp_trees = read.delim("../INVERSIONS/snp.data.trees.summary.txt", header = F)
@@ -203,7 +87,7 @@ library(circlize)
 library(grid)
 
 all_invs_raffonei = invs[invs$species_list == "rPodRaf1#1",]
-shared_raffonei = merge(shared[shared$rPodRaf1 == 1,-14] %>% 
+shared_raffonei = merge(shared[shared$rPodRaf1 == 1,-13] %>% 
                           pivot_longer(cols = c(4:16)) %>% 
                           filter(value > 0) %>% 
                           mutate(species_list = "rPodRaf1#1") %>% 
@@ -211,11 +95,10 @@ shared_raffonei = merge(shared[shared$rPodRaf1 == 1,-14] %>%
                         sample_data[c(16,17)], by.x = "name", by.y = "MyName") %>% 
   dplyr::rename(presenceinotherclades = clade)
 all_invs_raffonei = merge(all_invs_raffonei, shared_raffonei, by = c("species_list", "max_start", "min_end"), all.x = TRUE) %>% unique()
-all_invs_raffonei = merge(all_invs_raffonei, final, by.x = c("species","start_species_impg","end_species_impg"), by.y = c("species","subject_start","subject_end"), all = TRUE) %>% unique()
+all_invs_raffonei = merge(all_invs_raffonei, final, by.x = c("species","start_species_syri","end_species_syri"), by.y = c("species","subject_start","subject_end"), all = TRUE) %>% unique()
 
-all_invs_raffonei$inv_ids = paste0(all_invs_raffonei$species,"_", all_invs_raffonei$start_species_impg, "_", all_invs_raffonei$end_species_impg)
+all_invs_raffonei$inv_ids = paste0(all_invs_raffonei$species,"_", all_invs_raffonei$start_species_syri, "_", all_invs_raffonei$end_species_syri)
 all_invs_raffonei = all_invs_raffonei %>% mutate(presenceinotherclades = if_else(is.na(presenceinotherclades), "unique", presenceinotherclades))
-all_invs_raffonei = all_invs_raffonei[all_invs_raffonei$width > 1000,]
 
 presence_df = all_invs_raffonei[,c("inv_ids", "presenceinotherclades", "N.y")] 
 presence_df = presence_df[presence_df$presenceinotherclades != "unique",]
@@ -233,7 +116,7 @@ trees_df$snp_tree = TRUE
 trees_df = trees_df[,c("inv_ids","clade", "snp_tree", "bootstrap")]
 trees_df = trees_df[!is.na(trees_df$clade),]
 colnames(trees_df) = c("inv_ids","clade", "snp_tree", "bootstrap")
-inversion_order <- all_invs_raffonei[,25, drop = FALSE] %>% mutate(chr = sapply(str_split(sapply(str_split(inv_ids, "#"), .subset ,3), "_"),.subset,1))   %>% arrange(as.numeric(chr)) %>% unique() %>% pull(inv_ids)
+inversion_order <- all_invs_raffonei[,26, drop = FALSE] %>% mutate(chr = sapply(str_split(sapply(str_split(inv_ids, "#"), .subset ,3), "_"),.subset,1))   %>% arrange(as.numeric(chr)) %>% unique() %>% pull(inv_ids)
 species_order <- c("Iberian", "Muralis", "Siculus", "Sicilian-Maltese", "Western", "Balkan")
 
 hits_long = merge(merge(presence_df, seq_df, by = c("inv_ids", "clade"), all = TRUE), trees_df, by = c("inv_ids", "clade"), all = TRUE)
@@ -293,122 +176,84 @@ p3 = hits_long[match(order, hits_long$inv_ids),c(1,6), drop = FALSE] %>% unique(
   scale_x_log10()
 
 pdf("../Figures/Raffonei_full_analysis.pdf", width = 15, height = 9)
-p2 + p3
+p2 + p3 + plot_layout(widths = c(8,3))
 dev.off()
-
-##Check how the results compare if you overlap the inversions with the genome wide estimation in 50kb windows
-check = NULL
-for (i in unique(all_noncolinear_modified$Chr)) {
-  
-  chr_data = all_noncolinear_modified[all_noncolinear_modified$Chr == i, ]
-  
-  cld = unique(chr_data$clade)
-  if (length(cld) != 1) {
-    warning(sprintf("Chr '%s' has %d distinct 'clade' values (expected 1) - using the first one. Please check your data.", i, length(cld)))
-    cld = cld[1]
-  }
-  
-  windows_df = chr_data %>%
-    dplyr::select(Compared_clade, queries, Window_length_bp) %>%
-    separate(queries, into = c("seqnames", "ranges"), sep = ":") %>%
-    separate(ranges, into = c("start", "end"), sep = "-", convert = TRUE)  # convert = TRUE -> numeric start/end
-  
-  windows = makeGRangesFromDataFrame(windows_df, keep.extra.columns = TRUE)
-  
-  inv_sub = invs[invs$species == i, ] %>%
-    dplyr::select(species, subject_start, subject_end, shared_between_species)
-  
-  final = windows_df[0, ]  # empty template; filled in below if there are overlaps
-  
-  if (nrow(inv_sub) > 0) {
-    inversions = makeGRangesFromDataFrame(inv_sub,
-                                          seqnames.field = "species",
-                                          start.field    = "subject_start",
-                                          end.field      = "subject_end",
-                                          keep.extra.columns = TRUE)
-    
-    hits = findOverlaps(windows, inversions)
-    
-    if (length(hits) > 0) {
-      query_hits   = windows[queryHits(hits)]
-      subject_hits = inversions[subjectHits(hits)]
-      overlaps     = pintersect(query_hits, subject_hits)
-      
-      final = unique(data.frame(data.frame(query_hits), data.frame(subject_hits),
-                                overlap_length = width(overlaps)))
-    }
-  }
-  
-  ## ---- record which (Chr, window, Compared_clade) combos overlap an inversion ----
-  if (nrow(final) > 0) {
-    check = rbind(check, final)
-  }
-  
-}
-check[grepl("rPodRaf1#1", check$seqnames.1),] %>% 
-  group_by(Compared_clade,seqnames.1,start.1,end.1, width.1) %>% 
-  summarise(sum(overlap_length)) %>% 
-  group_by(perc = `sum(overlap_length)`*100/width.1) %>% 
-  group_by(seqnames.1,start.1,end.1, width.1) %>% 
-  slice_max(perc, with_ties = TRUE) %>% data.frame()
 
 ## Plot karyotype
 library(RIdeogram)
-bed_raf = beds[beds$Focal_genome == "rPodRaf1",]
-bed_raf = bed_raf %>% mutate("Chr" = Focal_chr)
-bed_raf = bed_raf[,c("Chr", "Start", "End")]
-bed_raf = bed_raf[bed_raf$Chr != "W",]
-mosaic = all_noncolinear_modified[all_noncolinear_modified$Focal_genome == "rPodRaf1",c("Focal_genome" ,"Focal_hap" ,"Focal_chr" ,"Chromosome_Window_Start", "Chromosome_Window_End", "Compared_clade")] %>% mutate("Chr" = Focal_chr, Value = case_when(Compared_clade == "Sicilian-Maltese" ~ 0, Compared_clade == "Muralis" ~ 50, Compared_clade == "Siculus" ~ 100, .default = 0)) %>% dplyr::select(Chr, Chromosome_Window_Start, Chromosome_Window_End, Value) 
-colnames(mosaic) = c("Chr", "Start", "End", "Value")
-mosaic$Chr <- unname(as.character(mosaic$Chr))
-ideogram(karyotype = bed_raf, overlaid = mosaic, output = "../Figures/Raffonei.mosaic.karyotype.svg", colorset1 = c("grey", "darkgreen", "gold"))
 
-## SVbyEye plots checking equivalent regions in parental genomes
-library(SVbyEye)
-inversions_to_check = rbind(invs[invs$start_species_impg == "10990034",c(1:4)], invs[invs$start_species_impg == "32471599",c(1:4)]) 
+#Centromeres 
+centrs = read.delim("/groups/mpistaff/Zajac/analyses/Centromers/manually_curated_centromeres_quartet.txt")
+centrs = unique(centrs[,c(1:4)])
+centrs = centrs %>% 
+  left_join(beds %>% mutate(Species = paste0(Focal_genome, "#", Focal_hap), Chr = Focal_chr)) %>% dplyr::select(1:4,9) 
+centrs = centrs[centrs$centromere_start != 0,]
+centrs <- reverse_chromosomes(centrs, 
+                              chrs_to_reverse = chrs_to_flip,
+                              species = "Species",
+                              chrom_col = "Chr", 
+                              start_col = "centromere_start", 
+                              end_col = "centromere_end")
+centrs = centrs[centrs$Chr != "18",]
+all_invs = read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt")
+shared = all_invs[all_invs$is_singleton == "FALSE",] %>% 
+  dplyr::select("species","chr", "max_start" ,"min_end", "mean_length") %>% 
+  separate(species, into = c("species", "haplotype", "chr"), sep = "#") %>%
+  dplyr::select(1,3,4,5,6) %>% 
+  unique() %>% 
+  pivot_wider(names_from = species, values_from = mean_length) %>% 
+  replace(is.na(.),0) %>% mutate(across(c(4:17), ~ if_else(. > 0, 1,0))) %>%
+  mutate(N = rowSums(.[4:17])) 
+all_invs$shared_between_species = ""
+all_invs[paste0(all_invs$max_start, "-", all_invs$min_end) %in% paste0(shared[shared$N >1,]$max_start,"-",shared[shared$N >1,]$min_end),]$shared_between_species = "Yes"
+all_invs <- all_invs %>% left_join(bed %>% dplyr::rename(chr = Chr), by = "chr")
+all_invs <- all_invs %>% mutate(dummy_ref = "x", chr_num = sapply(str_split(chr, "#"), .subset, 3))
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_ref", chrom_col = "chr_num",
+  start_col = "start", end_col = "end"
+)
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_ref", chrom_col = "chr_num",
+  start_col = "max_start", end_col = "min_end"
+)
+all_invs <- all_invs %>% dplyr::select(-dummy_ref, -Start, -End)
 
-pafs = chr_map[chr_map$chromosome %in% sapply(str_split(inversions_to_check$chr, "#"), .subset, 3),]$community
-pafs = list.files(paste0("/home/zajac/SYRI/community", pafs, "/"), pattern = "paf", recursive = T, full.names = T)
-pafs_for_plotting = NULL
-for (i in pafs){
-  name = str_remove(str_remove(sapply(str_split(i, "/"), .subset, 8), ".rev.fasta.sorted.paf"),  ".fasta.sorted.paf")
-  paf.table <- readPaf(
-    paf.file = i,
-    include.paf.tags = TRUE, restrict.paf.tags = "cg"
+# 2. Merge in QUERY chromosome length (needed for both syri + impg flips)
+# ---------------------------------------------------------------
+all_invs <- all_invs %>%
+  left_join(
+    beds %>% mutate(species = paste0(Focal_genome, "#", Focal_hap, "#", Focal_chr)),
+    by = c("species")
   )
-  pafs_for_plotting[[name]] = paf.table
-}
+# 3. Flip syri + impg coordinates
+# ---------------------------------------------------------------
+all_invs <- all_invs %>% mutate(dummy_query = "x")
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_query", chrom_col = "chr_num",
+  start_col = "start_species_syri", end_col = "end_species_syri"
+)
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_query", chrom_col = "chr_num",
+  start_col = "start_species_impg", end_col = "end_species_impg"
+)
+all_invs <- all_invs %>%
+  dplyr::select(-dummy_query, -chr_num, -Start, -End)
 
-
-inversions_to_check_pafs = apply(inversions_to_check, 1, function(x){
-  chr = str_remove(as.character(x[["chr"]]), "rPodCre2.1#1")
-  start = as.numeric(x[["start"]]) - 10000
-  end = as.numeric(x[["end"]]) + 10000
-  start2 = as.numeric(x[["start"]]) - 5000000
-  end2 = as.numeric(x[["end"]]) + 5000000
-  newpafs = NULL
-  for (i in names(pafs_for_plotting)[grepl(paste0(chr, "$"), names(pafs_for_plotting))]){
-    out = pafs_for_plotting[[i]][pafs_for_plotting[[i]]$t.start > start & pafs_for_plotting[[i]]$t.end < end & pafs_for_plotting[[i]]$q.start > start2 & pafs_for_plotting[[i]]$q.end < end2,]
-    newpafs[[i]] = out
-  }
-  allnewpafs = bind_rows(newpafs)
-  return(allnewpafs)
-})
-
-miroplots = NULL
-for (seq in 1:length(inversions_to_check_pafs)){
-  plots = NULL
-  for (x in unique(inversions_to_check_pafs[[seq]]$q.name)){
-    p = plotMiro(inversions_to_check_pafs[[seq]][inversions_to_check_pafs[[seq]]$q.name == x,], genomic.scale = "kbp")
-    plots[[x]] = p
-  }
-  miroplots[[seq]] = plots
-}
-
-pdf("Figures/Praffonei_INV_CHR13.pdf", height = 8, width = 7)
-miroplots[[1]]$`rPodRaf1#1#13`/miroplots[[1]]$`rPodMur119#2#13`/miroplots[[1]]$`rPodMur119#1#13`/miroplots[[1]]$`PodMur1#1#13` + plot_layout(guides = "collect")
-dev.off()
-pdf("Figures/Praffonei_INV_CHR13.2.pdf", height = 8, width = 7)
-miroplots[[2]]$`rPodRaf1#1#13`/miroplots[[2]]$`rPodSic1#2#13`/miroplots[[2]]$`rPodSic1#1#13` + plot_layout(guides = "collect")
+pdf("../Figures/Raffonei_introgressedregions_pgdsuite_comb.pdf", width = 10, height = 6)
+ggplot(mosaic, aes(x = Start, y = Value, fill = Value)) + 
+  geom_line()  + 
+  geom_segment(data = all_invs[all_invs$species_list == "rPodRaf1#1",] %>% 
+                 dplyr::rename(Chr = Focal_chr),
+               aes(x = start_species_syri, xend = end_species_syri, y = 150, yend = 150, colour =shared_between_species ),linewidth = 3, inherit.aes = FALSE) + 
+  geom_point(data = centrs[centrs$Species == "rPodRaf1#1",], 
+             aes(x = centromere_start, y = -5), colour = "red", inherit.aes = FALSE, size = 1) + 
+  geom_point(data = centrs[centrs$Species == "rPodRaf1#1",], aes(x = centromere_end, y = -5), colour = "red", inherit.aes = FALSE, size = 1) + 
+  facet_grid(factor(Chr, levels = c(seq(1,18,1), "Z"))~.) + 
+  theme_classic() + 
+  scale_colour_manual(values = c("#5C415D", "#C89933"))
 dev.off()
 

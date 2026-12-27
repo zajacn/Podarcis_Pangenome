@@ -15,4 +15,4 @@ DIR=/home/zajac
 k=$SLURM_ARRAY_TASK_ID
 module load python/3.9.13
 
-python 00_pipeline/pangenome_dispensable_windows.py -i community${k}.s5000/community${k}.sorted.gfa -w 50000 -o GenomicMosaicism/Disp.node.sharing.combined.50kb.community${k}.colinear.csv -t 8 --colinear
+python 00_pipeline/pangenome_dispensable_windows.py -i community${k}.s5000/community${k}.sorted.gfa -w 50000 -o GenomicMosaicism/Disp.node.sharing.combined.50kb.community${k}.colinear.csv -t 8

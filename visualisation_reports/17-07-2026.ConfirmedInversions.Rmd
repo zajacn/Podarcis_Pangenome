@@ -18,7 +18,7 @@ knitr::opts_chunk$set(
 ```
 
 ```{r setup, include=FALSE, echo=FALSE, message=FALSE, warning=FALSE}
-library(pafr)
+library(vcfR)
 library(utils)
 library(dplyr)
 library(tidyverse)
@@ -29,30 +29,23 @@ library(ezRun)
 library(ggbeeswarm)
 library(data.table)
 library(DT)
-library(ggh4x)
-library(rtracklayer)
-source("functions.R")
+library(parallel)
+source("../scripts/functions.R")
 
-#Load inversions
-invs = read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt")
-invs$mean_length = invs$min_end - invs$max_start
-invs$width = invs$end - invs$start
+# Metadata
+sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
+sample_data$clade=factor(sample_data$clade,levels=c("Balkan","Sicilian-Maltese","Western","Siculus","Muralis","Iberian"))
 
+#Make sure centromeres are on the same side
+chrs_to_flip <- c("1","4","7","8","11","12")
+
+# Bed coordinates for cretensis
 bed = read.delim("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/rPodCre2.1#1.all.fasta.fai", header = F)
 bed$Start = 1
 bed = bed[,c(1,6,2)]
 colnames(bed) = c("Chr", "Start", "End")
-bed$length = bed$End - bed$Start
-bed$Chr = factor(bed$Chr, levels = paste0("rPodCre2.1#1#", c(seq(1,18,1), "Z")))
 
-sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
-smp = c(setNames(sample_data$clade,paste0(sample_data$MyName, "#1")), setNames(sample_data$clade,paste0(sample_data$MyName, "#2")))
-sample_data$clade = factor(sample_data$clade, levels = c("Balkan", "Muralis", "Siculus", "Iberian", "Sicilian-Maltese", "Western"))
-
-#load centromeres
-centrs = read.delim("/groups/mpistaff/Zajac/analyses/Centromers/manually_curated_centromeres_quartet.txt")
-
-#Load also other bed files
+#Load bed files for all species
 beds = list.files("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/", pattern = "fai", full.names = TRUE)
 beds = lapply(beds, function(x){ 
   bed = read.delim(x, header = F)
@@ -63,31 +56,101 @@ beds = lapply(beds, function(x){
   return(bed)
 })
 beds = bind_rows(beds)
+
+#Centromeres 
+centrs = read.delim("/groups/mpistaff/Zajac/analyses/Centromers/manually_curated_centromeres_quartet.txt")
+centrs = unique(centrs[,c(1:4)])
+centrs = centrs %>% 
+  left_join(beds %>% mutate(Species = paste0(Focal_genome, "#", Focal_hap), Chr = Focal_chr)) %>% dplyr::select(1:4,9) 
+centrs = centrs[centrs$centromere_start != 0,]
+centrs <- reverse_chromosomes(centrs, 
+                            chrs_to_reverse = chrs_to_flip,
+                            species = "Species",
+                            chrom_col = "Chr", 
+                            start_col = "centromere_start", 
+                            end_col = "centromere_end")
+centrs = centrs[centrs$Chr != "18",]
+
+#Define cats of interest
+order_chr = c("acrocentrics", "no centromere", "18", "Z")
+
+#Load INVs
+all_invs <- read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt") %>%
+  mutate(genome = sub("#.*", "", species_list),
+         inv_id = if_else(is.na(clusters.membership),
+                          paste(chr, "single", row_number(), sep = "_"),   # each singleton is its own inversion
+                          paste(chr, clusters.membership, sep = "_"))) %>%
+  group_by(inv_id) %>%
+  mutate(n_species = n_distinct(genome),
+         shared_between_species = if_else(n_species > 1, "shared", "unique")) %>%
+  ungroup()
+
+# 1. Flip REFERENCE coordinates: chr/start/end AND chr/max_start/min_end
+# ---------------------------------------------------------------
+all_invs <- all_invs %>% left_join(bed %>% dplyr::rename(chr = Chr), by = "chr")
+all_invs <- all_invs %>% mutate(dummy_ref = "x", chr_num = sapply(str_split(chr, "#"), .subset, 3))
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_ref", chrom_col = "chr_num",
+  start_col = "start", end_col = "end"
+)
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_ref", chrom_col = "chr_num",
+  start_col = "max_start", end_col = "min_end"
+)
+all_invs <- all_invs %>% dplyr::select(-dummy_ref, -Start, -End)
+
+# 2. Merge in QUERY chromosome length (needed for both syri + impg flips)
+# ---------------------------------------------------------------
+all_invs <- all_invs %>%
+  left_join(
+    beds %>% mutate(species = paste0(Focal_genome, "#", Focal_hap, "#", Focal_chr)),
+    by = c("species")
+  )
+all_invs <- all_invs %>% mutate(dummy_query = "x")
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_query", chrom_col = "chr_num",
+  start_col = "start_species_syri", end_col = "end_species_syri"
+)
+all_invs <- reverse_chromosomes(
+  all_invs, chrs_to_reverse = chrs_to_flip,
+  species = "dummy_query", chrom_col = "chr_num",
+  start_col = "start_species_impg", end_col = "end_species_impg"
+)
+all_invs <- all_invs %>%
+  dplyr::select(-dummy_query, -chr_num, -Start, -End)
+invs = all_invs
+
+colour_scheme = c("shared" = "#5C415D", "unique" = "#C89933")
+
+
+theme_fig <- theme_classic(base_size = 9, base_family = "Helvetica") +
+  theme(axis.text = element_text(size = 7, colour = "black"),
+        strip.background = element_blank(), strip.text = element_text(size = 8),
+        plot.title = element_text(size = 9), plot.title.position = "plot",
+        legend.title = element_blank(), legend.text = element_text(size = 7),
+        legend.position = "top", legend.justification = "left",
+        legend.key.size = unit(8, "pt"), legend.margin = margin(0, 0, 0, 0),
+        plot.tag = element_text(size = 10, face = "bold"))
 ```
 
 
 # Length distribution of shared inversions vs singletons
 
 ```{r, fig.height=5, fig.width=7}
-ggplot(invs, aes(width, colour = is_singleton)) + geom_density() + scale_x_log10()
+ll = ggplot(all_invs, aes(end - start, colour = shared_between_species)) + geom_density(linewidth = 2) + scale_x_log10() + theme_fig + scale_colour_manual(values = colour_scheme)
+
+pdf("../Figures/INV_length_dist.pdf", width = 5, height = 5)
+ll
+dev.off()
 ```
 
 
 # Summary Numbers
 
 ```{r, fig.height=5, fig.width=7}
-
-shared = invs[invs$is_singleton == "FALSE",] %>% 
-    dplyr::select("species","chr", "max_start" ,"min_end", "mean_length") %>% 
-    separate(species, into = c("species", "haplotype", "chr"), sep = "#") %>%
-    dplyr::select(1,3,4,5,6) %>% 
-    unique() %>% 
-    pivot_wider(names_from = species, values_from = mean_length) %>% 
-    replace(is.na(.),0) %>% mutate(across(c(4:17), ~ if_else(. > 0, 1,0))) %>%
-    mutate(N = rowSums(.[4:17])) 
-
-invs$shared_between_species = ""
-invs[paste0(invs$max_start, "-", invs$min_end) %in% paste0(shared[shared$N >1,]$max_start,"-",shared[shared$N >1,]$min_end),]$shared_between_species = "Yes"
 
 print(data.frame("total_number_of_inversions_across_all_species" = nrow(unique(invs[invs$is_singleton == "TRUE",c(6,7,8)])) + nrow(shared[shared$N == 1,]) + sum(shared[shared$N > 1,]$N),
            "total_numer_of_inversions_shared_between_species" = sum(shared[shared$N > 1,]$N),
@@ -110,45 +173,28 @@ print(invs %>% mutate(length = end - start) %>% group_by(shared_between_species)
 
 ```{r, fig.height=5, fig.width=7}
 
-invs_split = split(invs,invs$is_singleton)
+single_hap_species <- c("PodMur1", "rPodLil1.2", "rPodRaf1") 
 
-shared_haplotypes = unique(invs_split$`FALSE` %>% dplyr::select("species_list","chr", "max_start","min_end","mean_length")) %>% 
-  separate(species_list, into = c("species", "haplotype"), sep = "#") %>% 
-  pivot_wider(names_from = haplotype, values_from = mean_length)
-shared_species = shared
+zyg <- invs %>%
+  distinct(inv_id, genome, Focal_hap, shared_between_species) %>%
+  group_by(inv_id, genome, shared_between_species) %>%
+  summarise(n_haps = n_distinct(Focal_hap), .groups = "drop") %>%
+  mutate(zygosity = case_when(
+    genome %in% single_hap_species ~ "unknown",
+    n_haps == 2                    ~ "homozygous",
+    TRUE                           ~ "heterozygous"),
+    category2 = if_else(shared_between_species == "shared",
+                        "shared", "unique"))
 
-homozygosity_in_shared_between_species = shared_haplotypes[shared_haplotypes$max_start %in% shared_species[shared_species$N > 1,]$max_start & shared_haplotypes$min_end %in%  shared_species[shared_species$N > 1,]$min_end,] %>% 
-  mutate(category = if_else(is.na(`1`) | is.na(`2`), "heterozygous", "homozygous")) %>%
-  group_by(category,species) %>% summarise(n_distinct(paste0(max_start, min_end))) %>% 
-  pivot_wider(names_from = category, values_from = `n_distinct(paste0(max_start, min_end))`) %>%
-  replace(is.na(.), 0) %>% 
-  mutate(total = heterozygous + homozygous) %>% 
-  mutate(homozygous = homozygous/total) %>% 
-  mutate(heterozygous = heterozygous/total) 
+df <- zyg %>%
+  count(genome, category2, zygosity) %>%
+  group_by(genome, category2) %>%
+  mutate(total = sum(n), prop = n / total) %>%
+  ungroup() %>%
+  rename(species = genome, variable = zygosity, value = prop)
 
-sing=unique(invs_split$`TRUE` %>% dplyr::select("species_list","chr","start","end")) %>% 
-  separate(species_list, into = c("species", "haplotype"), sep = "#") %>%
-  group_by(species) %>% 
-  summarise("heterozygous" = n_distinct(paste0(chr,start,end)))
-
-homozygosity_in_shared_between_haplotypes = merge(sing, shared_haplotypes[!(shared_haplotypes$max_start %in% shared_species[shared_species$N > 1,]$max_start & shared_haplotypes$min_end %in%  shared_species[shared_species$N > 1,]$min_end),] %>% 
-        mutate(category = if_else(is.na(`1`) | is.na(`2`), "heterozygous", "homozygous")) %>%
-        group_by(category,species) %>% summarise(n_distinct(paste0(max_start, min_end))) %>% 
-        pivot_wider(names_from = category, values_from = `n_distinct(paste0(max_start, min_end))`), by = "species", all.x = TRUE) %>%
-  replace(is.na(.), 0) %>% 
-  mutate(total = heterozygous + homozygous) %>% 
-  mutate(homozygous = homozygous/total) %>% 
-  mutate(heterozygous = heterozygous/total) 
-
-homozygosity_in_shared_between_haplotypes$category2 = "unique_to_each_species"
-homozygosity_in_shared_between_species$category2 = "shared_between_species"
-
-df = rbind(homozygosity_in_shared_between_haplotypes, homozygosity_in_shared_between_species)
-df = df %>% reshape2::melt(id.vars = colnames(df)[c(-2,-3)])
-df$variable = as.character(df$variable)
-df[df$species %in% c("PodMur1", "rPodLil1.2", "rPodRaf1"),]$variable = "unknown"
-df$species = sample_data[match(df$species, sample_data$MyName),]$Organism.Name
-df$clade = sample_data[match(df$species, sample_data$Organism.Name),]$clade
+df$species <- sample_data$Organism.Name[match(df$species, sample_data$MyName)]
+df$clade   <- sample_data$clade[match(df$species, sample_data$Organism.Name)]
 
 #Now lets plot 
 clade_colors <- c("Iberian" = "magenta2", "Muralis" ="green", "Siculus" ="gold2", "Sicilian-Maltese" ="darkcyan","Western" ="blue3", "Balkan" ="brown")
@@ -225,6 +271,132 @@ pv = merge(data.frame(value2 = colSums(shared[shared$N == 1,c(4:17)])) %>%
 pdf("../Figures/INV_heterozygosity.pdf", height = 10, width = 5)
 pv/px
 dev.off()
+
+```
+
+# Heterozygosity average
+
+```{r, fig.height=5, fig.width=7}
+
+lll = ggplot(df %>% filter(variable != "unknown"), aes(variable,n, fill = category2)) + geom_col(position = "dodge") + scale_fill_manual(values = colour_scheme) + theme_fig + facet_grid(~category2)
+
+pdf("../Figures/INV_heterozygosity_combined.pdf", height = 4, width = 4)
+lll
+dev.off()
+
+```
+
+
+# Positions of shared and unique inversions
+
+```{r, fig.height=5, fig.width=7}
+
+
+ref <- "rPodCre2.1#1"
+get_chr <- function(x) sapply(strsplit(x, "#"), `[`, 3)
+
+inv_plot <- invs %>%
+  mutate(chr_num   = get_chr(chr),
+         singleton = as.logical(is_singleton),
+         s = if_else(singleton, start, max_start),
+         e = if_else(singleton, end,   min_end)) %>%
+  group_by(inv_id, chr_num, shared_between_species) %>%
+  summarise(inv_start = min(pmin(s, e)), inv_end = max(pmax(s, e)), .groups = "drop")
+
+assign_lanes <- function(s, e) {
+  lane <- integer(length(s)); lane_end <- numeric(0)
+  for (i in order(s)) {
+    l <- which(lane_end < s[i])[1]
+    if (is.na(l)) { lane_end <- c(lane_end, e[i]); l <- length(lane_end) } else lane_end[l] <- e[i]
+    lane[i] <- l
+  }
+  lane
+}
+inv_plot <- inv_plot %>%
+  group_by(chr_num) %>%
+  mutate(lane = assign_lanes(inv_start, inv_end)) %>%
+  ungroup()
+
+# chromosome lengths and centromeres 
+chr_len <- bed %>% transmute(chr_num = get_chr(Chr), len = End)
+
+cen <- centrs %>%
+  filter(Species == ref) %>%
+  group_by(chr_num = Chr) %>%
+  summarise(cs = min(centromere_start) / 1e6, ce = max(centromere_end) / 1e6, .groups = "drop")
+
+# chromosome order
+lv <- unique(chr_len$chr_num)
+lv <- lv[order(suppressWarnings(as.numeric(lv)), lv)]
+# lv <- setdiff(lv, "18")
+
+chr_len  <- chr_len  %>% filter(chr_num %in% lv) %>% mutate(chr_num = factor(chr_num, levels = lv))
+inv_plot <- inv_plot %>% filter(chr_num %in% lv) %>% mutate(chr_num = factor(chr_num, levels = lv))
+cen      <- cen      %>% filter(chr_num %in% lv) %>% mutate(chr_num = factor(chr_num, levels = lv))
+
+# ideogram geometry -
+w   <- 0.6     # chromosome width
+lw  <- 0.12    # width of one inversion lane
+gap <- 0.08    # gap between chromosome and first lane
+pad <- 0.5     # space before next chromosome
+max_len <- max(chr_len$len) / 1e6
+cap <- 0.015 * max_len                     # length of the rounded tips (Mb)
+
+layout <- chr_len %>%
+  arrange(chr_num) %>%
+  left_join(inv_plot %>% group_by(chr_num) %>% summarise(n_lanes = max(lane)), by = "chr_num") %>%
+  mutate(n_lanes = coalesce(n_lanes, 0L),
+         slot    = w + gap + n_lanes * lw + pad,
+         x0      = cumsum(lag(slot, default = 0)) + w / 2) %>%
+  left_join(cen, by = "chr_num")
+
+chrom_outline <- function(L, x0, cs = NA, ce = NA, n = 1500) {
+  y <- seq(0, L, length.out = n)
+  d <- pmax(cap - y, y - (L - cap), 0)
+  f_end <- sqrt(pmax(0, 1 - (d / cap)^2))
+  f_cen <- 1
+  if (!is.na(cs)) {
+    mid <- (cs + ce) / 2
+    hs  <- max((ce - cs) / 2, 0.012 * max_len)  
+    t   <- pmin(abs(y - mid) / hs, 1)
+    f_cen <- 0.35 + 0.65 * (1 - cos(pi * t)) / 2
+  }
+  hw <- w / 2 * f_end * f_cen
+  data.frame(x = c(x0 + hw, rev(x0 - hw)), y = c(y, rev(y)))
+}
+
+outlines <- do.call(rbind, lapply(seq_len(nrow(layout)), function(i) {
+  r <- layout[i, ]
+  data.frame(chr_num = r$chr_num, chrom_outline(r$len / 1e6, r$x0, r$cs, r$ce))
+}))
+
+inv_rect <- inv_plot %>%
+  left_join(layout %>% select(chr_num, x0), by = "chr_num") %>%
+  mutate(xmin = x0 + w / 2 + gap + (lane - 1) * lw,
+         xmax = xmin + lw * 0.8,
+         ymin = inv_start / 1e6,
+         ymax = pmax(inv_end / 1e6, ymin + 0.004 * max_len))   # minimum visible height
+
+# plot
+lp <- ggplot() +
+  geom_polygon(data = outlines, aes(x, y, group = chr_num),
+               fill = "grey92", colour = "grey35", linewidth = 0.3) +
+  geom_rect(data = inv_rect,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
+                fill = shared_between_species)) +
+  geom_text(data = layout, aes(x = x0, y = -0.03 * max_len, label = chr_num),
+            size = 3.5, fontface = "bold") +
+  scale_y_reverse(name = "Position (Mb)", expand = expansion(mult = c(0.01, 0.02))) +
+  scale_fill_manual(values = colour_scheme, name = NULL) +
+  coord_cartesian(clip = "off") +
+  theme_minimal() +
+  theme(axis.text.x        = element_blank(),
+        axis.title.x       = element_blank(),
+        panel.grid.major.x = element_blank(),
+        panel.grid.minor   = element_blank(),
+        legend.position    = "top")
+
+lp
 
 ```
 
@@ -328,6 +500,17 @@ p +
 
 ```{r, fig.height=5, fig.width=7}
 
+all_invs <- read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt") %>%
+  mutate(genome = sub("#.*", "", species_list),
+         inv_id = if_else(is.na(clusters.membership),
+                          paste(chr, "single", row_number(), sep = "_"),   # each singleton is its own inversion
+                          paste(chr, clusters.membership, sep = "_"))) %>%
+  group_by(inv_id) %>%
+  mutate(n_species = n_distinct(genome),
+         shared_between_species = if_else(n_species > 1, "shared", "unique")) %>%
+  ungroup()
+invs = all_invs
+
 gffs = list.files("/groups/mpistaff/Zajac/proteomes/data/ALL_Tiberius_annotated/", pattern = ".gtf", full.names = T)
 names(gffs) = str_remove(str_remove(gffs, ".gtf"), "/groups/mpistaff/Zajac/proteomes/data/ALL_Tiberius_annotated//")
 gffs[["PodMur1#1"]] = "/groups/mpistaff/Zajac/proteomes/data/GCF_004329235.1/genomic.corrected.gff"
@@ -409,21 +592,23 @@ for (i in names(gffs)){
   gene_density_all_sp = rbind(gene_density_all_sp, result)
 }
 
-p = rbind(gene_density_all_sp[,c(1,4)] %>% mutate(category2 = "genome_average") %>% mutate(shared_between_species = "genome_wide_average"), number_of_genes_per_inversion[,c(1,7,5)] %>% mutate(category2 = "within_inversions")) %>% mutate(species = sapply(str_split(subject_seqname, "#"), .subset, 1)) %>% mutate(shared_between_species = case_when(shared_between_species == "Yes"~ "inversions_shared_between_species",shared_between_species == ""~ "inversions_unique_to_each_species", .default =  "genome_wide_average")) %>% filter(species != "rPodCre2.1") %>% ggplot(aes(species, gene_density, fill = shared_between_species)) + geom_violin() + scale_fill_manual(values = c("darkgrey","#923700",  "#002542")) + theme_bw() + labs(x = "", y = "Gene density per 1Mb", fill = "category") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+p = rbind(gene_density_all_sp[,c(1,4)] %>% mutate(category2 = "genome_average") %>% mutate(shared_between_species = "genome_wide_average"), number_of_genes_per_inversion[,c(1,7,5)] %>% mutate(category2 = "within_inversions")) %>% mutate(species = sapply(str_split(subject_seqname, "#"), .subset, 1)) %>% mutate(shared_between_species = case_when(shared_between_species == "shared"~ "shared",shared_between_species == "unique"~ "unique", .default =  "genome_wide_average")) %>% filter(species != "rPodCre2.1") %>% ggplot(aes(species, gene_density, fill = shared_between_species)) + geom_violin() + scale_fill_manual(values = c("white", "#5C415D" ,"#C89933")) + theme_bw() + labs(x = "", y = "Gene density per 1Mb", fill = "category") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
 
 p$data$species = sample_data[match(p$data$species, sample_data$MyName),]$Organism.Name
 
+llll = ggplot(p$data, aes(shared_between_species, gene_density)) + 
+    geom_boxplot(outliers = F) + 
+    theme_bw() + 
+    stat_compare_means(comparisons = combn(unique(p$data$shared_between_species), 2, simplify = FALSE)[c(1)], method = "wilcox.test", label = "p.signif", hide.ns = TRUE, label.y = 100) +  
+    stat_compare_means(comparisons = combn(unique(p$data$shared_between_species), 2, simplify = FALSE)[c(2)], method = "wilcox.test", label = "p.signif", hide.ns = TRUE, label.y = 120) +
+    labs(x = "", y = "Gene density (/1Mb)") + theme_fig
 
 pdf("../Figures/Gene_density_in_INVs.pdf", width = 6, height = 5)
-ggplot(p$data, aes(shared_between_species, gene_density)) + 
-  geom_boxplot() + 
-  theme_bw() + 
-  stat_compare_means(comparisons = combn(unique(p$data$shared_between_species), 2, simplify = FALSE), method = "wilcox.test", label = "p.signif", hide.ns = TRUE) + 
-  labs(x = "", y = "Gene density (/1Mb)")
+llll
 dev.off()
 ```
 
-#How far are inversions from centromeres
+# How far are inversions from centromeres
 
 ```{r, fig.height=5, fig.width=7}
 
@@ -437,6 +622,7 @@ invs %>%
   summarise(median(diff))
 
 ```
+
 
 ```{r, fig.height=5, fig.width=7}
 
@@ -459,7 +645,74 @@ result <- data.frame(
 
 ```
 
+# Repeats in Inversions
 
+```{r, fig.height=5, fig.width=7}
+repeats =  fread("../Species_Specific_Masking/repeats.allhaplotypes.revised.tsv", sep = "\t")
+repeats$species = sapply(str_split(repeats$query, "#"), .subset, 1)
+repeats$haplotype = sapply(str_split(repeats$query, "#"), .subset, 2)
+repeats$chromosome = sapply(str_split(repeats$query, "#"), .subset, 3)
+repeats$seqid = repeats$query
+repeats_gr <- makeGRangesFromDataFrame(repeats[,c(15,2,3,6)], 
+                                       seqnames.field = "seqid", 
+                                       start.field = "positioninquery_begin", 
+                                       end.field = "positioninquery_end", 
+                                       keep.extra.columns = T)
+
+all_invs_gr <- makeGRangesFromDataFrame(all_invs[,c("species", "start_species_syri", "end_species_syri", "shared_between_species")], 
+                                     seqnames.field  =  "species", start.field = "start_species_syri", end.field = "end_species_syri", keep.extra.columns = T
+)
+hits = findOverlaps(all_invs_gr, repeats_gr)
+query_hits   <- all_invs_gr[queryHits(hits)]
+subject_hits <- repeats_gr[subjectHits(hits)]
+overlaps <- pintersect(query_hits, subject_hits)
+result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    inv_len         = end(query_hits) - start(query_hits),
+    shared          = query_hits$shared_between_species,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    repeat_len      = end(subject_hits) - start(subject_hits),
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    repeats = subject_hits$repeat_class,
+    overlap_length  = width(overlaps)
+) %>% unique()
+inv_overlap = result %>% group_by(query_seqname, query_start, query_end, shared) %>% dplyr::summarise(overlap_length = sum(overlap_length), repeat_len = sum(repeat_len), inv_len = mean(inv_len)) 
+
+p = rbind(inv_overlap %>% 
+    dplyr::rename("seqnames" = "query_seqname") %>% 
+    mutate("Feature" = if_else(shared == "Yes", "shared INV", "unique INV"), seqnames = paste0(sapply(str_split(seqnames, "#"), .subset, 1), "#", sapply(str_split(seqnames, "#"), .subset, 2)), perc_overlap = (overlap_length*100)/(query_end - query_start))  %>% 
+    group_by(Feature, seqnames) %>% 
+    dplyr::summarise(perc_overlap = mean(perc_overlap)), summary_repeats_final %>% #you need to load summary_repeats_final from a Distribution script
+        group_by(Focal_genome, Focal_hap) %>% 
+        summarise(perc_overlap = mean(covered_bases)) %>% 
+        mutate("seqnames" = paste0(Focal_genome, "#", Focal_hap)) %>% 
+        ungroup() %>% dplyr::select(4,3) %>% mutate("Feature" = "Genome-wide")) %>% 
+    ggplot(aes(factor(Feature, levels = c("Genome-wide", "DEL (>=50bp)", "INS (>=50bp)", "shared INV", "unique INV")),perc_overlap )) + 
+    geom_boxplot() + theme_bw() + labs(x = "", y = "% of length in TEs and Repeats") 
+
+p = p + 
+  stat_compare_means(comparisons = combn(unique(p$data$Feature), 2, simplify = FALSE)[c(2)], method = "wilcox.test", label = "p.signif", hide.ns = TRUE, label.y = 65) + 
+  stat_compare_means(comparisons = combn(unique(p$data$Feature), 2, simplify = FALSE)[c(3)], method = "wilcox.test", label = "p.signif", hide.ns = TRUE, label.y = 70) 
+
+```
+
+
+# Combining plots into a single figure
+
+```{r, fig.height=5, fig.width=7}
+
+
+pdf("../Figures/Fig4.pdf", width = 21, height = 18)
+(((ll / lll) | lp) + plot_layout(widths = c(1,5))) / (lpp | p | llll)  + plot_layout(heights = c(3,2))
+dev.off()
+
+
+```
 
 #Proportion of core disp and private in each inversion
 

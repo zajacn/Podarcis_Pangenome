@@ -1,0 +1,1960 @@
+---
+title: "SVs in TEs"
+author: "Natalia Zajac"
+date: "05/11/2025"
+output:
+  html_document: 
+    highlight: pygments
+    theme: sand
+    code_folding: true
+    toc: true
+    toc_float: true
+---
+
+# This notebook aims to evaluate and analyse SV data
+
+```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+library(vcfR)
+library(utils)
+library(dplyr)
+library(tidyverse)
+library(reshape2)
+library(cowplot)
+library(patchwork)
+library(ezRun)
+library(ggbeeswarm)
+library(data.table)
+library(DT)
+library(parallel)
+source("../scripts/functions.R")
+library(ape)
+
+# Metadata
+sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
+sample_data$clade=factor(sample_data$clade,levels=c("Balkan","Sicilian-Maltese","Western","Siculus","Muralis","Iberian"))
+
+#Make sure centromeres are on the same side
+chrs_to_flip <- c("1","4","7","8","11","12")
+
+# Bed coordinates for cretensis
+bed = read.delim("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/rPodCre2.1#1.all.fasta.fai", header = F)
+bed$Start = 1
+bed = bed[,c(1,6,2)]
+colnames(bed) = c("Chr", "Start", "End")
+
+#Load bed files for all species
+beds = list.files("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/", pattern = "fai", full.names = TRUE)
+beds = lapply(beds, function(x){ 
+  bed = read.delim(x, header = F)
+  bed$Start = 1
+  bed = bed[,c(1,6,2)]
+  colnames(bed) = c("Chr", "Start", "End")
+  bed  = bed %>% separate(Chr, into = c("Focal_genome",  "Focal_hap", "Focal_chr"), sep = "#")
+  return(bed)
+})
+beds = bind_rows(beds)
+
+#Centromeres 
+centrs = read.delim("/groups/mpistaff/Zajac/analyses/Centromers/manually_curated_centromeres_quartet.txt")
+centrs = unique(centrs[,c(1:4)])
+centrs = centrs %>% 
+  left_join(beds %>% mutate(Species = paste0(Focal_genome, "#", Focal_hap), Chr = Focal_chr)) %>% dplyr::select(1:4,9) 
+centrs = centrs[centrs$centromere_start != 0,]
+centrs <- reverse_chromosomes(centrs, 
+                            chrs_to_reverse = chrs_to_flip,
+                            species = "Species",
+                            chrom_col = "Chr", 
+                            start_col = "centromere_start", 
+                            end_col = "centromere_end")
+centrs = centrs[centrs$Chr != "18",]
+
+#Define cats of interest
+order_chr = c("acrocentrics", "no centromere", "18", "Z")
+# Repeats and TEs - classification
+# ---------------------------------------------------------------
+# Helper function: bins a chromosome arm/region into N blocks and
+# computes repeat density (% covered) per block
+# ---------------------------------------------------------------
+bin_by_blocks <- function(df, group_cols, total_col, value_col, divisor, labels, 
+                           normalize = TRUE, offset_col = NULL) {
+  
+  n_breaks <- length(labels) - 1
+  
+  df %>%
+    mutate(blocks = round(.data[[total_col]] / divisor, 0)) %>%
+    group_by(across(all_of(group_cols))) %>%
+    group_modify(~ {
+      offset <- if (!is.null(offset_col)) unique(.x[[offset_col]]) else 0
+      breaks <- offset + seq(unique(.x$blocks), 
+                              unique(.x[[total_col]]) - unique(.x$blocks), 
+                              length.out = n_breaks)
+      .x %>% mutate(block = as.character(ezCut(end, breaks, labels = as.character(labels))))
+    }) %>%
+    ungroup() %>%
+    group_by(across(all_of(c(group_cols, "block", "blocks")))) %>%
+    summarise(!!value_col := sum(.data[[value_col]]), .groups = "drop") %>%
+    { if (normalize) mutate(., !!value_col := .data[[value_col]] * 100 / as.numeric(blocks)) else . }
+}
+
+# Load
+# ---------------------------------------------------------------
+summary_repeats <- fread("../Species_Specific_Masking/repeats.allhaplotypes.summary.revised.tsv", sep = "\t")
+summary_repeats = summary_repeats %>% separate(chrom, into = c("Focal_genome", "Focal_hap", "Focal_chr"), sep = "#")
+summary_repeats <- summary_repeats[summary_repeats$Focal_chr != "W",]
+summary_repeats = data.table(summary_repeats)
+summary_repeats[, Focal_hap := as.character(Focal_hap)]
+summary_repeats[, Species := paste0(Focal_genome, "#", Focal_hap)]
+
+# Merge chromosome lengths + reverse flipped chromosomes
+# ---------------------------------------------------------------
+summary_repeats <- merge(summary_repeats, beds, by = c("Focal_genome", "Focal_hap", "Focal_chr")) %>% unique()
+
+summary_repeats <- reverse_chromosomes(
+  summary_repeats,
+  chrs_to_reverse = chrs_to_flip,
+  species    = "Species",
+  chrom_col  = "Focal_chr",
+  start_col  = "win_start",
+  end_col    = "win_end"
+)
+
+summary_repeats = summary_repeats %>% dplyr::rename(start = win_start, end = win_end)
+
+# Merge centromere info
+# ---------------------------------------------------------------
+summary_repeats <- merge(
+  summary_repeats, unique(centrs[, 1:4]),
+  by.x = c("Species", "Focal_chr"), by.y = c("Species", "Chr"),
+  all.x = TRUE
+) %>% unique()
+
+
+# Split into "has centromere info" vs "no centromere info"
+# ---------------------------------------------------------------
+has_centromere <- summary_repeats %>% filter(!is.na(centromere_start))
+no_centromere  <- summary_repeats %>% filter(is.na(centromere_start))
+
+
+# Categorize arms for chromosomes WITH centromere info
+# ---------------------------------------------------------------
+summary_repeats_acros <- has_centromere %>%
+  mutate(cat = case_when(
+    start >= centromere_start & end <= centromere_end   ~ "within centromere",
+    start <  centromere_start & end <  centromere_start ~ "p-arm",
+    start >  centromere_end   & end >  centromere_end   ~ "q-arm",
+    .default = "borderline"
+  )) %>%
+  dplyr::select(-Start) %>%
+  group_by(Focal_genome, Focal_hap, Focal_chr, cat) %>%
+  mutate(total = case_when(
+    cat == "within centromere" ~ unique(centromere_end - centromere_start),
+    cat == "p-arm"             ~ unique(centromere_start),
+    cat == "q-arm"             ~ unique(End) - unique(centromere_end),
+    .default = NA_real_
+  )) %>%
+  ungroup() %>%
+  split(.$cat)
+
+summary_repeats_acros$borderline <- NULL
+
+# ---- Bin each arm category ----
+summary_repeats_acros$`p-arm` <- bin_by_blocks(
+  summary_repeats_acros$`p-arm`,
+  group_cols = c("Focal_genome", "Focal_hap", "Focal_chr"),
+  total_col = "total", value_col = "covered_bases",
+  divisor = 25, labels = 1:25, normalize = TRUE
+)
+
+summary_repeats_acros$`q-arm` <- bin_by_blocks(
+  summary_repeats_acros$`q-arm`,
+  group_cols = c("Focal_genome", "Focal_hap", "Focal_chr"),
+  total_col = "total", value_col = "covered_bases",
+  divisor = 74, labels = 27:100, normalize = TRUE,
+  offset_col = "centromere_end"
+)
+
+summary_repeats_acros$`within centromere` <- summary_repeats_acros$`within centromere` %>%
+  mutate(block = as.character(26), blocks = total) %>%
+  group_by(Focal_genome, Focal_hap, Focal_chr, block, blocks) %>%
+  summarise(covered_bases = sum(covered_bases), .groups = "drop") %>%
+  mutate(covered_bases = covered_bases * 100 / as.numeric(blocks))
+
+# Categorize chromosomes WITHOUT centromere info
+# ---------------------------------------------------------------
+summary_repeats_rest <- no_centromere %>%
+  mutate(cat = case_when(
+    Focal_chr %in% c("15", "16", "17") ~ "no centromere",
+    Focal_chr == "Z"  ~ "Z",
+    Focal_chr == "18" ~ "18",
+    .default = "unidentified"
+  )) %>%
+  dplyr::select(-Start, -centromere_start, -centromere_end)
+
+summary_repeats_rest <- bin_by_blocks(
+  summary_repeats_rest,
+  group_cols = c("Focal_genome", "Focal_hap", "Focal_chr"),
+  total_col = "End", value_col = "covered_bases",   # <-- fixed
+  divisor = 100, labels = 1:100, normalize = TRUE
+)
+
+# Combine everything into one dataframe
+# ---------------------------------------------------------------
+summary_repeats_final <- bind_rows(
+  summary_repeats_acros$`p-arm`,
+  summary_repeats_acros$`q-arm`,
+  summary_repeats_acros$`within centromere`,
+  summary_repeats_rest
+)
+
+# Assign region based purely on chromosome identity
+# ---------------------------------------------------------------
+summary_repeats_final <- summary_repeats_final %>%
+  mutate(region = case_when(
+    Focal_chr %in% as.character(1:14)  ~ "acrocentrics",
+    Focal_chr %in% c("15", "16", "17") ~ "no centromere",
+    Focal_chr == "18" ~ "18",
+    Focal_chr == "Z"  ~ "Z",
+    .default = "unidentified"
+  ))
+
+
+# SVs (INDELs)
+# Load
+# ---------------------------------------------------------------
+all_comb = NULL
+for (i in list.files("../SV_intersects/largeSVs/", pattern = "merged.DEFAULT")[!grepl("annot",list.files("../SV_intersects/largeSVs/", pattern = "merged.DEFAULT"))]){
+    comb = read.vcfR(paste0("../SV_intersects/largeSVs/", i))
+    comb = cbind(data.frame(comb@fix), data.frame(comb@gt))
+    comb = comb %>% 
+      mutate(countALT = nchar(ALT), countN = str_count(ALT, "N")) %>% 
+      mutate(perc = countN/countALT) %>% filter(perc < 0.5) 
+    comb = comb %>% dplyr::mutate(across(10:23, ~ str_remove(., ":.*"))) %>% 
+        mutate(REFLEN = nchar(REF), ALTLEN = nchar(ALT)) %>% 
+        mutate(SVTYPE = sub(".*SVTYPE=([^;]+).*", "\\1", INFO),
+               TYPE=sub(".*;TYPE=([^;]+).*", "\\1", INFO),
+               AVG_LEN = sub(".*AVG_LEN=([^;]+).*", "\\1", INFO), 
+               AVG_START = sub(".*AVG_START=([^;]+).*", "\\1", INFO), 
+               AVG_END = sub(".*AVG_END=([^;]+).*", "\\1", INFO)) %>% 
+        mutate(SVTYPE = case_when(SVTYPE == "INS" ~ "INS", 
+               SVTYPE == "DEL" ~ "DEL", 
+               (!SVTYPE %in% c("INS", "DEL")) &  !is.na(TYPE) ~ TYPE, 
+               (!SVTYPE %in% c("INS", "DEL")) &  is.na(TYPE) ~ "NA"))
+    comb = comb[,c(1,2,3,10:23,27:33)]
+    comb = comb %>% dplyr::mutate(across(colnames(comb)[4:17], ~ case_when(. == "0|0" ~ 0, . == "0" ~ 0, . == "1|1" ~ 1, . == "1" ~ 1,  . == "0|1" ~ 1, . == "1|0" ~ 1, . == ".|1" ~ 1, . == "0|."~ 0, . == ".|0" ~ 0, . == "1|." ~ 1 )))
+    all_comb[[i]] = comb
+}
+all_comb = bind_rows(all_comb)
+all_comb$LEN = abs(all_comb$ALTLEN - all_comb$REFLEN)
+all_comb$nb_species = rowSums(all_comb[,c(4:17)] > 0)
+for_karyotype = all_comb[all_comb$nb_species >=1,]
+indels_per_species = NULL
+indels_per_species[["rPodRaf1"]] = all_comb[all_comb$X10_0_rPodRaf1 %in% 1,c(1:3)] %>% unique() %>% mutate(Focal_genome = "rPodRaf1")
+indels_per_species[["rPodFil1"]] = all_comb[all_comb$X3_0_rPodFil1 %in% 1,c(1:3)] %>% unique() %>% mutate(Focal_genome = "rPodFil1")
+indels_per_species[["rPodTil1"]] = all_comb[all_comb$X12_0_rPodTil1 %in% 1,c(1:3)] %>% unique() %>% mutate(Focal_genome = "rPodTil1")
+indels_per_species = lapply(indels_per_species, function(x){
+  x %>%
+    mutate(Value = 1) %>%                     
+    dplyr::rename(Chr = CHROM, end = POS) %>%        
+    left_join(bed, by = "Chr") %>%
+  mutate(Species = "rPodCre2.1#1",
+         chr = sapply(str_split(Chr, "#"), .subset, 3),
+         end = as.numeric(end))
+})
+indels_per_species = bind_rows(indels_per_species)
+for_karyotype <- merge(
+  indels_per_species, unique(centrs[, 1:4]),
+  by.x = c("Species", "chr"), by.y = c("Species", "Chr"),
+  all.x = TRUE
+) %>% unique()
+
+# Reverse flipped chromosomes
+# ---------------------------------------------------------------
+for_karyotype <- reverse_chromosomes(
+  for_karyotype,
+  chrs_to_reverse = chrs_to_flip,
+  species    = "Species",
+  chrom_col  = "chr",
+  start_col  = "end",   # same column used for both since it's a point, not a range
+  end_col    = "end"
+)
+
+# Split: has centromere info vs not
+# ---------------------------------------------------------------
+kary_has_centromere <- for_karyotype %>% filter(!is.na(centromere_start))
+kary_no_centromere  <- for_karyotype %>% filter(is.na(centromere_start))
+
+# Categorize arms directly from SV position vs centromere boundaries
+# ---------------------------------------------------------------
+kary_acros <- kary_has_centromere %>%
+  mutate(cat = case_when(
+    end >= centromere_start & end <= centromere_end ~ "within centromere",
+    end <  centromere_start                          ~ "p-arm",
+    end >  centromere_end                            ~ "q-arm",
+    .default = "borderline"
+  )) %>%
+  group_by(Chr, cat, Focal_genome) %>%
+  mutate(total = case_when(
+    cat == "within centromere" ~ unique(centromere_end - centromere_start),
+    cat == "p-arm"             ~ unique(centromere_start),               
+    cat == "q-arm"             ~ unique(End) - unique(centromere_end),   
+    .default = NA_real_
+  )) %>%
+  ungroup() %>%
+  split(.$cat)
+kary_acros$borderline <- NULL
+
+# ---- Bin each arm directly from raw SV positions ----
+kary_acros$`p-arm` <- bin_by_blocks(
+  kary_acros$`p-arm`,
+  group_cols = c("Chr", "Focal_genome"), total_col = "total", value_col = "Value",
+  divisor = 25, labels = 1:25, normalize = TRUE
+) %>% dplyr::rename(SVdensity = Value)
+
+kary_acros$`q-arm` <- bin_by_blocks(
+  kary_acros$`q-arm`,
+  group_cols = c("Chr", "Focal_genome"), total_col = "total", value_col = "Value",
+  divisor = 74, labels = 27:100, normalize = TRUE,
+  offset_col = "centromere_end"   
+) %>% dplyr::rename(SVdensity = Value)
+
+kary_acros$`within centromere` <- kary_acros$`within centromere` %>%
+  mutate(block = "26", blocks = total) %>%
+  group_by(Chr, block, blocks, Focal_genome) %>%
+  summarise(SVdensity = sum(Value), .groups = "drop") %>%
+  mutate(SVdensity = SVdensity * 100 / as.numeric(blocks))
+
+# Chromosomes WITHOUT centromere info -- bin directly into 100 blocks
+# ---------------------------------------------------------------
+kary_rest <- bin_by_blocks(
+  kary_no_centromere,
+  group_cols = c("Chr", "Focal_genome"), total_col = "End", value_col = "Value",
+  divisor = 100, labels = 1:100, normalize = TRUE
+) %>% dplyr::rename(SVdensity = Value)
+
+# Combine + categorize
+# ---------------------------------------------------------------
+kary_final <- bind_rows(
+  kary_acros$`p-arm`,
+  kary_acros$`q-arm`,
+  kary_acros$`within centromere`,
+  kary_rest
+) %>%
+  mutate(chr_category = case_when(
+    Chr %in% c("rPodCre2.1#1#Z") ~ "Z", 
+    Chr %in% c("rPodCre2.1#1#18") ~ "18", 
+    Chr %in% c("rPodCre2.1#1#15", "rPodCre2.1#1#16", "rPodCre2.1#1#17") ~ "no centromere", 
+    .default = "acrocentrics"
+))
+
+kary_final = kary_final %>% mutate(chr = sapply(str_split(Chr, "#"), .subset, 3))
+
+#Recombination rate
+# Load
+# ---------------------------------------------------------------
+recomb = read.delim("/groups/evodiv/NataliaZ/Podarcis_RecombinationRate/all.rho.50kb.CustomDiscretisation.txt")
+recomb = recomb[recomb$sample != "rPodLio1_reads",]
+recomb$chromosome = paste0("rPodCre2.1#1#", recomb$chromosome)
+recomb = recomb %>% mutate(sample = case_when(sample == "Pra_DB26218" ~ "rPodRaf1", sample == "PmuSP_DB13473" ~ "PodMur1", sample == "Pcr_DB28394" ~ "rPodCre2.1" ,.default = sample))
+
+colour_scheme = setNames(c("cyan4","green","magenta2","brown","cyan4","brown","magenta2","brown","green","blue","yellow","blue","magenta2","brown","blue" ),unique(recomb$sample))
+
+# Helper function change: bins a chromosome arm/region into N blocks using a 
+# WIDTH-WEIGHTED MEAN (appropriate for rate/density values like rho)
+# ---------------------------------------------------------------
+bin_by_blocks_mean <- function(df, group_cols, total_col, value_col, 
+                                divisor, labels, offset_col = NULL) {
+  
+  n_breaks <- length(labels) - 1
+  
+  df %>%
+    mutate(blocks = round(.data[[total_col]] / divisor, 0)) %>%
+    group_by(across(all_of(group_cols))) %>%
+    group_modify(~ {
+      offset <- if (!is.null(offset_col)) unique(.x[[offset_col]]) else 0
+      breaks <- offset + seq(unique(.x$blocks), 
+                              unique(.x[[total_col]]) - unique(.x$blocks), 
+                              length.out = n_breaks)
+      .x %>% mutate(block = as.character(ezCut(end, breaks, labels = as.character(labels))),
+                     window_width = end - start)
+    }) %>%
+    ungroup() %>%
+    group_by(across(all_of(c(group_cols, "block", "blocks")))) %>%
+    summarise(
+      n_windows   = sum(!is.na(.data[[value_col]])),
+      !!value_col := weighted.mean(.data[[value_col]], w = window_width, na.rm = TRUE),
+      .groups = "drop")
+}
+
+# Prep: rename, merge chromosome length + centromere info
+# "sample" is preserved throughout as an extra grouping variable
+# ---------------------------------------------------------------
+recomb_prepped <- recomb %>% 
+  group_by(sample) %>% 
+  mutate(rho = (rho - mean(rho, na.rm = TRUE)) / sd(rho, na.rm = TRUE))  %>% 
+  ungroup() %>%
+  dplyr::select(sample, Chr = chromosome, start = window_start, end = window_end, Value = rho) %>%
+  left_join(bed, by = "Chr") %>%
+  mutate(Species = "rPodCre2.1#1",
+         chr = sapply(str_split(Chr, "#"), .subset, 3),
+         start = as.numeric(start),
+         end = as.numeric(end))
+
+recomb_prepped <- merge(
+  recomb_prepped, unique(centrs[, 1:4]),
+  by.x = c("Species", "chr"), by.y = c("Species", "Chr"),
+  all.x = TRUE
+) %>% unique()
+
+# Reverse flipped chromosomes
+# ---------------------------------------------------------------
+recomb_prepped <- reverse_chromosomes(
+  recomb_prepped,
+  chrs_to_reverse = chrs_to_flip,
+  species    = "Species",
+  chrom_col  = "chr",
+  start_col  = "start",
+  end_col    = "end"
+)
+
+# Split: has centromere info vs not (chr18 stays in "no centromere" group)
+# ---------------------------------------------------------------
+recomb_has_centromere <- recomb_prepped %>% filter(!is.na(centromere_start))
+recomb_no_centromere  <- recomb_prepped %>% filter(is.na(centromere_start))
+
+# Categorize arms for chromosomes WITH centromere info
+# ---------------------------------------------------------------
+recomb_acros <- recomb_has_centromere %>%
+  mutate(cat = case_when(
+    start >= centromere_start & end <= centromere_end   ~ "within centromere",
+    start <  centromere_start & end <  centromere_start ~ "p-arm",
+    start >  centromere_end   & end >  centromere_end   ~ "q-arm",
+    .default = "borderline"
+  )) %>%
+  group_by(Chr, cat) %>%
+  mutate(total = case_when(
+    cat == "within centromere" ~ unique(centromere_end - centromere_start),
+    cat == "p-arm"             ~ unique(centromere_start),
+    cat == "q-arm"             ~ unique(End) - unique(centromere_end),
+    .default = NA_real_
+  )) %>%
+  ungroup() %>%
+  split(.$cat)
+
+recomb_acros$borderline <- NULL
+
+recomb_acros$`p-arm` <- bin_by_blocks_mean(
+  recomb_acros$`p-arm`,
+  group_cols = c("sample", "Chr"), total_col = "total", value_col = "Value",
+  divisor = 25, labels = 1:25
+) %>% dplyr::rename(RecombRate = Value)
+
+recomb_acros$`q-arm` <- bin_by_blocks_mean(
+  recomb_acros$`q-arm`,
+  group_cols = c("sample", "Chr"), total_col = "total", value_col = "Value",
+  divisor = 74, labels = 27:100,
+  offset_col = "centromere_end"
+) %>% dplyr::rename(RecombRate = Value)
+
+recomb_acros$`within centromere` <- recomb_acros$`within centromere` %>%
+  mutate(window_width = end - start) %>%
+  group_by(sample, Chr) %>%
+  summarise(
+    block  = "26",
+    blocks = unique(total),
+    RecombRate = weighted.mean(Value, w = window_width, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Chromosomes WITHOUT centromere info (chr18 included) -- bin into 28 blocks
+# ---------------------------------------------------------------
+recomb_rest <- bin_by_blocks_mean(
+  recomb_no_centromere,
+  group_cols = c("sample", "Chr"), total_col = "End", value_col = "Value",
+  divisor = 100, labels = 1:100
+) %>% dplyr::rename(RecombRate = Value)
+
+# Combine everything
+# ---------------------------------------------------------------
+recomb_final <- bind_rows(
+  recomb_acros$`p-arm`,
+  recomb_acros$`q-arm`,
+  recomb_acros$`within centromere`,
+  recomb_rest
+) %>%
+  mutate(chr = sapply(str_split(Chr, "#"), .subset, 3)) %>%
+  mutate(chr_category = case_when(
+    chr %in% as.character(1:14)  ~ "acrocentrics",
+    chr %in% c("15", "16", "17") ~ "no centromere",
+    chr == "18" ~ "18",
+    chr == "Z"  ~ "Z",
+    .default = "unidentified"
+  ))
+
+ordersp = sample_data %>% arrange(clade) %>% pull(MyName) %>% rev() 
+
+# Combine everything
+
+chr_map = read.delim("../chromosome_sets/community.chr.map")
+tree <- read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
+phylo_dist <- cophenetic.phylo(tree)
+distance_df <- as.data.frame(as.table(phylo_dist)) %>%
+  dplyr::rename(
+    Focal_genome = Var1,
+    Compared_genome = Var2,
+    Phylo_distance = Freq
+  )
+distance_df = distance_df[distance_df$Focal_genome != distance_df$Compared_genome,]
+distance_df = distance_df %>% group_by(Focal_genome) %>% mutate(min_dist = min(Phylo_distance), closest_relative = if_else(Phylo_distance == min_dist, TRUE, FALSE))
+distance_df[distance_df$Focal_genome == "rPodSic1" & distance_df$Compared_genome == "PodMur1",]$closest_relative = TRUE
+distance_df[distance_df$Focal_genome == "rPodSic1" & distance_df$Compared_genome == "rPodMur119",]$closest_relative = TRUE
+distance_df[distance_df$Focal_genome == "rPodSic1" & distance_df$Compared_genome == "rPodVau1",]$closest_relative = TRUE
+closest <- distance_df %>% ungroup() %>% filter(closest_relative) %>%
+  group_by(Focal_genome = as.character(Focal_genome)) %>%
+  summarise(closest_set = list(as.character(Compared_genome)), .groups = "drop")
+
+assign_block <- function(df, group_cols, total_col, position_col, divisor, labels, offset_col = NULL) {
+  n_breaks <- length(labels) - 1
+  df %>%
+    group_by(across(all_of(group_cols))) %>%
+    group_modify(~ {
+      offset <- if (!is.null(offset_col)) unique(.x[[offset_col]]) else 0
+      total  <- unique(.x[[total_col]])
+      blockwidth <- round(total / divisor, 0)
+      breaks <- offset + seq(blockwidth, total - blockwidth, length.out = n_breaks)
+      .x %>% mutate(block = as.character(ezCut(.data[[position_col]], breaks, labels = as.character(labels))))
+    }) %>%
+    ungroup()
+}
+
+#Phylogenetic discordance
+
+all_noncolinear = NULL
+for (i in seq(0,18,1)){
+  df = read.delim(paste0("../PhyloTree/GenomicMosaicism/Disp.node.sharing.combined.50kb.community", i, ".csv"), sep = ",")
+  
+  df = df %>% 
+    mutate(Species = paste0(sapply(str_split(Focal_Path, "#"), .subset, 1), "#", sapply(str_split(Focal_Path, "#"), .subset, 2)), 
+           Chr = sapply(str_split(Focal_Path, "#"), .subset, 3))
+  
+  df = df %>% 
+    left_join(beds %>% mutate(Species = paste0(Focal_genome, "#", Focal_hap), Chr = Focal_chr) %>% 
+                dplyr::select(Species, Chr, End), 
+              by = c("Species", "Chr"))
+  df = df %>% left_join(unique(centrs[,1:4]), by = c("Species", "Chr"))
+  
+  this_chrom_flip = i %in% chr_map[chr_map$chromosome %in% chrs_to_flip,]$community
+  if (this_chrom_flip){
+    flip_chrs = chr_map[chr_map$community == i,]$chromosome
+    df = reverse_chromosomes(df, chrs_to_reverse = flip_chrs,
+                             species = "Species", chrom_col = "Chr", 
+                             start_col = "Chromosome_Window_Start", 
+                             end_col = "Chromosome_Window_End")
+  }
+  
+  df = df %>% dplyr::select(-Species, -Chr)
+  
+  df  = df %>% 
+    separate(Compared_Path, into = c("Compared_genome", "Compared_hap", "Compared_chr"), sep = "#") %>% 
+    separate(Focal_Path, into = c("Focal_genome", "Focal_hap", "Focal_chr"), sep = "#")
+  
+  ## 1. Collapse to one value per Compared_genome (ignore which hap) 
+  genome_level <- df %>%
+    group_by(Focal_genome, Focal_hap, Focal_chr,
+             Chromosome_Window_Start, Chromosome_Window_End,
+             Compared_genome) %>%
+    summarise(Shared_pct_genome = max(Shared_pct, na.rm = TRUE), .groups = "drop")
+  # (max() rather than mean() so a single well-aligned hap isn't 
+  #  dragged down by a poorly-assembled sister hap)
+  
+  ## 2. Compute robust stats *at the genome level* 
+  genome_level <- genome_level %>%
+    group_by(Focal_genome, Focal_hap, Focal_chr,
+             Chromosome_Window_Start, Chromosome_Window_End) %>%
+    mutate(
+      rank_desc   = rank(-Shared_pct_genome, ties.method = "first"),
+      top_val     = max(Shared_pct_genome, na.rm = TRUE),
+      second_val  = sort(Shared_pct_genome, decreasing = TRUE)[2],
+      rest_median = median(Shared_pct_genome[rank_desc != 1], na.rm = TRUE),
+      rest_mad    = mad(Shared_pct_genome[rank_desc != 1], na.rm = TRUE),
+      margin_abs  = top_val - second_val,
+      robust_z    = (top_val - rest_median) / (rest_mad + 1e-3)
+    ) %>%
+    ungroup()
+  
+  ## 3. Identify the winning genome + robustness flag, per window 
+  winners <- genome_level %>%
+    filter(rank_desc == 1) %>%
+    dplyr::select(Focal_genome, Focal_hap, Focal_chr,
+                  Chromosome_Window_Start, Chromosome_Window_End,
+                  Compared_genome, margin_abs, robust_z, top_val)
+  
+  margin_cutoff <- 1    
+  z_cutoff      <- quantile(genome_level$robust_z, 0.2, na.rm = TRUE)
+  min_shared    <- 10    
+  
+  winners <- winners %>%
+    mutate(is_robust_best = margin_abs >= margin_cutoff &
+             robust_z  >= z_cutoff &
+             top_val   >= min_shared)
+  
+  ## 4. Join back to the original hap-level df, then pick best hap of winner ---
+  df <- df %>%
+    inner_join(winners,
+               by = c("Focal_genome", "Focal_hap", "Focal_chr",
+                      "Chromosome_Window_Start", "Chromosome_Window_End",
+                      "Compared_genome")) %>%
+    group_by(Focal_genome, Focal_hap, Focal_chr,
+             Chromosome_Window_Start, Chromosome_Window_End) %>%
+    slice_max(Shared_pct, n = 1, with_ties = TRUE) %>%
+    ungroup() %>%
+    unique()
+  
+  df <- df %>% left_join(closest, by = "Focal_genome") %>%
+    mutate(is_closest = purrr::map2_lgl(Compared_genome, closest_set, ~ .x %in% .y)) %>%
+    dplyr::select(-closest_set)
+  df = merge(df, sample_data[,c(3,16,17)], by.x = "Focal_genome", by.y = "MyName", all.x = TRUE) %>% unique()
+  df = merge(df, sample_data[,c(16,17)] %>% dplyr::rename("Compared_clade" = clade), by.x = "Compared_genome", by.y = "MyName", all.x = TRUE) %>% unique()
+  df <- df %>%
+    mutate(window_description = case_when(
+      !is.na(is_robust_best) & !is_robust_best ~ "ambiguous_low_confidence",
+      is_closest                              ~ "phylogenetically_concordant",
+      clade == Compared_clade                 ~ "phylogenetically_concordant",
+      TRUE                                    ~ "phylogenetically_discordant"
+    ))
+  
+  # Arm-aware block labeling (6 p-arm / 1 centromere / 21 q-arm = 28 total)
+  # Borderline windows kept, just tagged -- not dropped
+  df_has_cen <- df %>% filter(!is.na(centromere_start)) %>%
+    mutate(cat = case_when(
+      Chromosome_Window_Start >= centromere_start & Chromosome_Window_End <= centromere_end ~ "within centromere",
+      Chromosome_Window_Start <  centromere_start & Chromosome_Window_End <  centromere_start ~ "p-arm",
+      Chromosome_Window_Start >  centromere_end   & Chromosome_Window_End >  centromere_end   ~ "q-arm",
+      .default = "borderline"
+    )) %>%
+    group_by(Focal_genome, Focal_hap, Focal_chr, cat) %>%
+    mutate(total = case_when(
+      cat == "within centromere" ~ unique(centromere_end - centromere_start),
+      cat == "p-arm"             ~ unique(centromere_start),
+      cat == "q-arm"             ~ unique(End) - unique(centromere_end),
+      .default = NA_real_
+    )) %>%
+    ungroup()
+  
+  df_no_cen <- df %>% filter(is.na(centromere_start))
+  
+  if (nrow(df_has_cen) > 0){
+    
+    df_acros <- split(df_has_cen, df_has_cen$cat)
+    
+    if (!is.null(df_acros$`p-arm`)){
+      df_acros$`p-arm` <- assign_block(
+        df_acros$`p-arm`, group_cols = c("Focal_genome","Focal_hap","Focal_chr"),
+        total_col = "total", position_col = "Chromosome_Window_End",
+        divisor = 25, labels = 1:25
+      )
+    }
+    
+    if (!is.null(df_acros$`q-arm`)){
+      df_acros$`q-arm` <- assign_block(
+        df_acros$`q-arm`, group_cols = c("Focal_genome","Focal_hap","Focal_chr"),
+        total_col = "total", position_col = "Chromosome_Window_End",
+        divisor = 74, labels = 27:100, offset_col = "centromere_end"
+      )
+    }
+    
+    if (!is.null(df_acros$`within centromere`)){
+      df_acros$`within centromere` <- df_acros$`within centromere` %>% mutate(block = "26")
+    }
+    
+    if (!is.null(df_acros$borderline)){
+      df_acros$borderline <- df_acros$borderline %>% mutate(block = "borderline")
+    }
+    df_has_cen <- bind_rows(df_acros)
+  }
+  
+  df_has_cen <- df_has_cen %>% dplyr::select(-any_of(c("cat", "total")))
+  
+  if (nrow(df_no_cen) > 0){
+    df_no_cen <- assign_block(
+      df_no_cen, group_cols = c("Focal_genome","Focal_hap","Focal_chr"),
+      total_col = "End", position_col = "Chromosome_Window_End",
+      divisor = 100, labels = 1:100
+    )
+  }
+  df <- bind_rows(df_has_cen, df_no_cen) %>% 
+    dplyr::select(-centromere_start, -centromere_end, -End)
+  all_noncolinear = rbind(all_noncolinear,df)
+}
+
+
+#Introgresion tested statistically
+## Load data
+dsuite_dir   <- "../SYRI/Dsuite/Dinvestigate_50kb/useful_tests/"
+dsuite_files <- list.files(dsuite_dir, pattern = "_100_100.txt")
+trios <- unique(gsub("_localFstats_community[0-9]+.Dinvestigate_100_100.txt", "", dsuite_files))
+
+## trios in which Til is P3 (SM donor tests): focal = P3, compared = P2
+til_p3 <- c("rPodErh1_rPodFil1_rPodTil1", "rPodErh1_rPodRaf1_rPodTil1",
+            "rPodGai1_rPodFil1_rPodTil1", "rPodGai1_rPodRaf1_rPodTil1",
+            "rPodMel1_rPodFil1_rPodTil1", "rPodMel1_rPodRaf1_rPodTil1")
+trios = trios[!trios %in% til_p3]
+
+dsuite_files_sub = NULL
+for (i in trios){ dsuite_files_sub = c(dsuite_files_sub, dsuite_files[grepl(i,dsuite_files)])}
+dsuite_files = dsuite_files_sub
+dsuite_results <- lapply(trios, function(i) {
+  files <- dsuite_files[grepl(i, dsuite_files)]
+  bind_rows(lapply(files, function(x) read.delim(paste0(dsuite_dir, x))))
+})
+names(dsuite_results) <- trios
+
+fdm <- bind_rows(dsuite_results, .id = "trio") %>%
+  mutate(P1 = str_split_fixed(trio, "_", 3)[, 1],
+         P2 = str_split_fixed(trio, "_", 3)[, 2],
+         P3 = str_split_fixed(trio, "_", 3)[, 3],
+         Focal_genome    = if_else(trio %in% til_p3, P3, P2),
+         focal_role      = if_else(trio %in% til_p3, "P3", "P2"),
+         Compared_genome = if_else(trio %in% til_p3, P2, P3),
+         Compared_clade  = as.character(sample_data$clade[match(Compared_genome, sample_data$MyName)]),
+         fdM_focal       = f_dM)
+
+count(fdm, trio, P1, Focal_genome, Compared_genome, Compared_clade, focal_role)
+
+## One row per Dsuite window and trio (unflipped coordinates)
+fdm_win <- fdm  %>%
+  mutate(Chr = sapply(str_split(chr, "#"), .subset, 3),
+         Species = paste0(sapply(str_split(chr, "#"), .subset, 1), "#",
+                          sapply(str_split(chr, "#"), .subset, 2)),
+         Chromosome_Window_Start = as.numeric(windowStart),
+         Chromosome_Window_End   = as.numeric(windowEnd)) %>%
+  dplyr::select(trio, P1, Species, Chr, chr, Chromosome_Window_Start, Chromosome_Window_End,
+                Focal_genome, Compared_genome, Compared_clade, fdM_focal)
+
+fdm_win <- merge(
+  fdm_win, unique(centrs[, 1:4]),
+  by.x = c("Species", "Chr"), by.y = c("Species", "Chr"),
+  all.x = TRUE
+) %>%
+  unique() %>%
+  left_join(beds %>%
+              mutate(Species = paste0(Focal_genome, "#", Focal_hap), Chr = Focal_chr) %>%
+              dplyr::select(Species, Chr, End),
+            by = c("Species", "Chr"))
+
+## Flip
+fdm_win <- reverse_chromosomes(
+  fdm_win,
+  chrs_to_reverse = chrs_to_flip,
+  species    = "Species",
+  chrom_col  = "Chr",
+  start_col  = "Chromosome_Window_Start",
+  end_col    = "Chromosome_Window_End"
+)
+
+fdm_win <- fdm_win %>%
+  mutate(start = Chromosome_Window_Start,
+         end   = Chromosome_Window_End,
+         Value = fdM_focal,
+         window_width = end - start) %>%
+  filter(!is.na(End))
+
+## Threshold per trio from the negative tail; flag strong windows
+## main: one threshold per trio (95% of fdM)
+fdm_win <- fdm_win %>%
+  group_by(trio) %>%
+  mutate(thr = quantile(abs(Value[Value < 0]), 0.95, na.rm = TRUE),
+         hi  = Value >  thr) %>%
+  ungroup()
+
+# Strong windows only count if a neighbouring window is also strong (tracts)
+fdm_win <- fdm_win %>%
+  arrange(trio, Chr, start) %>%
+  group_by(trio, Chr) %>%
+  mutate(hi_run = hi & (dplyr::lag(hi, default = FALSE) | dplyr::lead(hi, default = FALSE))) %>%
+  ungroup()
+
+bin_size <- 5e4
+win_bins <- fdm_win %>%
+  mutate(b1  = floor(start / bin_size),
+         b2  = floor((end - 1) / bin_size),
+         n_b = b2 - b1 + 1) %>%
+  tidyr::uncount(n_b, .id = "k") %>%
+  mutate(bin = b1 + k - 1)
+
+bins_clade <- win_bins %>%
+  group_by(Focal_genome, P1, Compared_clade, Chr, bin,
+           centromere_start, centromere_end, End) %>%
+  summarise(hi_run = any(hi_run), hi     = any(hi), 
+            .groups = "drop")
+
+add_blocks <- function(d, gc) {
+  d <- d %>% mutate(start = bin * bin_size,
+                    end   = pmin((bin + 1) * bin_size, End))
+  has <- d %>% filter(!is.na(centromere_start)) %>%
+    mutate(cat = case_when(
+             end >= centromere_start & end <= centromere_end ~ "within centromere",
+             end <  centromere_start                          ~ "p-arm",
+             end >  centromere_end                            ~ "q-arm",
+             .default = "borderline"),
+           total = case_when(cat == "p-arm" ~ centromere_start,
+                             cat == "q-arm" ~ End - centromere_end,
+                             .default = NA_real_))
+  bind_rows(
+    assign_block(filter(has, cat == "p-arm"), gc, total_col = "total", position_col = "end",
+                 divisor = 25, labels = 1:25),
+    assign_block(filter(has, cat == "q-arm"), gc, total_col = "total", position_col = "end",
+                 divisor = 74, labels = 27:100, offset_col = "centromere_end"),
+    filter(has, cat == "within centromere") %>% mutate(block = "26"),
+    assign_block(filter(d, is.na(centromere_start)), gc, total_col = "End", position_col = "end",
+                 divisor = 100, labels = 1:100)
+  )
+}
+
+bins_blk <- add_blocks(bins_clade, c("Focal_genome", "P1", "Compared_clade", "Chr"))
+
+#8. Counts per block, separately for each P1 -----------------------------------
+fdm_per_P1 <- bins_blk %>%
+  group_by(Focal_genome, P1, Compared_clade, Chr, block) %>%
+  summarise(n_bins        = n(),             # bins with any Dsuite window (total)
+            n_hi_run_bins = sum(hi_run),     # bins in strong fdM tracts (main)
+            n_hi_bins     = sum(hi),         # without tract requirement
+            .groups = "drop") %>%
+  mutate(block = as.numeric(block))
+
+#9. fdm_final: maximum over P1 per focal genome x clade x block -----------------
+## max taken on both sides (hi and lo), so the noise control is inflated the same way
+fdm_final <- fdm_per_P1 %>%
+  group_by(Focal_genome, Compared_clade, Chr, block) %>%
+  slice_max(order_by = n_hi_bins, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(P1_used = P1) %>%
+  mutate(prop_hi = n_hi_bins / n_bins,
+         chr_category = case_when(
+           Chr %in% as.character(1:14)  ~ "acrocentrics",
+           Chr %in% c("15", "16", "17") ~ "no centromere",
+           Chr == "18" ~ "18",
+           Chr == "Z"  ~ "Z",
+           .default = "unidentified"))
+
+## one row per focal genome x clade x block
+stopifnot(!any(duplicated(fdm_final[c("Focal_genome", "Compared_clade", "Chr", "block")])))
+
+## ---- checks -------------------------------------------------------------------
+fdm_win %>% distinct(trio, thr) %>% print(n = Inf)            # threshold per trio
+summary(fdm_final$n_bins)                                     # ~ block length / 50 kb
+stopifnot(all(fdm_final$n_hi_run_bins <= fdm_final$n_bins))
+
+## signal vs noise per genome x clade: hi should be clearly above lo
+fdm_final %>% group_by(Focal_genome, Compared_clade) %>%
+  summarise(blocks = n(),
+            share_hi_run = sum(n_hi_run_bins) / sum(n_bins),
+            share_hi     = sum(n_hi_bins) / sum(n_bins), .groups = "drop") %>%
+  print(n = Inf)
+
+## same per P1 (does one P1 stand out?)
+fdm_per_P1 %>% group_by(Focal_genome, P1, Compared_clade) %>%
+  summarise(share_hi_run = sum(n_hi_run_bins) / sum(n_bins), .groups = "drop") %>%
+  print(n = Inf)
+
+#Info combined between fdm and pangenome disp nodes
+fdm_with_pg_merged = readRDS("../SYRI/Dsuite/Dinvestigate_50kb/fdm_combined_withPG.rds")
+```
+
+
+#3. Linear mixed effects model
+
+```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+# =================================================================
+# STEP 1: Load packages
+# =================================================================
+
+pkgs <- c("glmmTMB", "DHARMa", "performance", "dplyr", "tidyr", "ggplot2",
+          "broom.mixed", "ggeffects", "mgcv", "patchwork")
+invisible(lapply(pkgs, library, character.only = TRUE))
+set.seed(42)
+theme_set(theme_bw(base_size = 11))
+## make sure the dplyr versions are used 
+slice     <- dplyr::slice;     select   <- dplyr::select;   filter  <- dplyr::filter
+rename    <- dplyr::rename;    first    <- dplyr::first;    n       <- dplyr::n
+summarise <- dplyr::summarise; mutate   <- dplyr::mutate;   arrange <- dplyr::arrange
+count     <- dplyr::count;     distinct <- dplyr::distinct
+
+# =================================================================
+# STEP 2: Create combined2 again but merge fdM and non_clonear by the compared clade
+# =================================================================
+
+arm_binned_combos <- has_centromere %>% 
+  distinct(Focal_genome, Focal_hap, Focal_chr)
+
+summary_repeats_for_corr <- summary_repeats_final %>% 
+  filter(Focal_genome %in% c("rPodRaf1", "rPodFil1", "rPodTil1")) %>% #Filter only for admixed genomes 
+  semi_join(arm_binned_combos, by = c("Focal_genome", "Focal_hap", "Focal_chr")) %>%
+  filter(region == "acrocentrics", block %in% as.character(c(1:25, 27:100))) %>%
+  mutate(arm = if_else(as.numeric(block) <= 25, "p-arm", "q-arm"))
+
+combined <- summary_repeats_for_corr %>%
+  dplyr::rename(sample = Focal_genome, chr = Focal_chr) %>%
+  left_join(
+    recomb_final %>% dplyr::select(sample, chr, block, RecombRate),
+    by = c("sample", "chr", "block")
+  ) %>%
+  left_join(
+    kary_final %>%
+      dplyr::select(sample = Focal_genome, chr, block, SVdensity),
+    by = c("sample", "chr", "block")
+  ) %>%
+  mutate(SVdensity = ifelse(sample %in% c("rPodFil1", "rPodRaf1", "rPodTil1"),
+                            coalesce(SVdensity, 0), SVdensity))
+
+combined2 = merge(combined, 
+                  all_noncolinear %>% 
+                    semi_join(arm_binned_combos, by = c("Focal_genome", "Focal_hap", "Focal_chr")) %>%
+                    filter(block %in% as.character(c(1:25, 27:100))) %>%
+                    group_by(Focal_genome, Focal_hap, Focal_chr, block, window_description, Compared_clade) %>% 
+                    summarise(windows = n_distinct(Chromosome_Window_Start), 
+                              Shared_pct = mean(Shared_pct)) %>% 
+                    group_by(Focal_genome, Focal_hap, Focal_chr, block)  %>% 
+                    mutate(total = sum(windows)) %>% ungroup() %>%
+                    mutate(phylogenetically_discordant = windows*100/total) %>% 
+                    filter(window_description == "phylogenetically_discordant"), 
+                  by.x = c("sample" , "Focal_hap" ,"chr"  , "block"),
+                  by.y = c("Focal_genome" ,"Focal_hap", "Focal_chr", "block"), 
+                  all.x = TRUE)  
+
+combined2 = combined2 %>% 
+  mutate(Shared_pct = if_else(is.na(Shared_pct), 0, Shared_pct), 
+         phylogenetically_discordant = if_else(is.na(phylogenetically_discordant), 0, phylogenetically_discordant), 
+         windows = if_else(is.na(windows), 0, windows))
+
+# Fill out the missing total windows column
+to_fill_up_total = all_noncolinear  %>%
+    group_by(Focal_genome, Focal_hap, Focal_chr, block, window_description, Compared_clade) %>% 
+    summarise(windows = n_distinct(Chromosome_Window_Start), 
+              Shared_pct = mean(Shared_pct)) %>% 
+    group_by(Focal_genome, Focal_hap, Focal_chr, block)  %>% 
+    mutate(total = sum(windows)) %>% 
+  ungroup() %>% 
+  dplyr::select(Focal_genome, Focal_hap, Focal_chr, block, total)
+
+combined2 <- combined2 %>%
+  left_join(
+    to_fill_up_total %>%
+      distinct(Focal_genome, Focal_hap, Focal_chr, block, total),
+    by = c(
+      "sample" = "Focal_genome",
+      "Focal_hap" = "Focal_hap",
+      "chr" = "Focal_chr",
+      "block" = "block"
+    ),
+    suffix = c("", "_new")
+  ) %>%
+  mutate(
+    total = coalesce(total, total_new)
+  ) %>%
+  select(-total_new) %>% 
+  mutate(total = coalesce(total, 0))
+
+combined2 <- merge(combined2, fdm_final,
+                   by.x = c("sample", "chr", "block", "Compared_clade"),
+                   by.y = c("Focal_genome", "Chr", "block", "Compared_clade"),
+                   all.x = TRUE)
+
+combined2 <- combined2 %>% dplyr::select(-any_of("blocks"))
+stopifnot(!any(duplicated(combined2[c("sample", "Focal_hap", "chr", "block", "Compared_clade")])))
+table(combined2$sample)                                      # only the 3 admixed genomes
+colSums(is.na(combined2[c("RecombRate", "SVdensity", "covered_bases", "total")]))
+
+#Check for correlation between phylogenetic discordance and fdM
+ggplot(combined2, aes(phylogenetically_discordant, n_hi_bins/n_bins)) + geom_point() + ggpubr::stat_cor(label.x.npc = "middle") + facet_grid(sample~Compared_clade, space = "free", scales = "free")
+
+# =================================================================
+# STEP 3: Test setup
+# =================================================================
+d_input = combined2
+arm_labels  <- c(p = "p-arm", q = "q-arm")  # how the arms are written in `arm`
+skewed      <- c("indel_dens")              # log1p before scaling 
+L_boot <- 5          # run length (in blocks) for the moving-block bootstrap
+B_boot <- 1000       # bootstrap replicates
+N_perm <- 200
+re_min_rel <- 0.01
+
+d_all <- d_input %>%
+  mutate(
+    sample     = factor(sample),
+    hap        = factor(Focal_hap),
+    genome     = factor(paste(sample, Focal_hap, sep = "_h")),   # haplotype genome
+    chr        = factor(chr),
+    gchr       = factor(paste(genome, chr, sep = ":")),          # one chromosome copy
+    block      = as.numeric(as.character(block)),
+    n_disc     = windows,
+    n_win      = total,
+    prop_disc  = phylogenetically_discordant / 100,
+    rec_z      = RecombRate,
+    te_pct     = covered_bases,
+    indel_dens = SVdensity,
+    shared_pct = Shared_pct,
+    fdm        = n_hi_bins,
+    n_win_fdm  = n_bins,
+    prop_fdm   = (n_hi_bins*100)/n_bins
+  )
+
+d_all %>% count(genome, chr, block) %>% count(n, name = "blocks")
+table(d_all$Compared_clade, useNA = "ifany")
+table(disc_zero = d_all$prop_disc == 0, fdm_missing = is.na(d_all$fdm))
+table(disc_zero = d_all$prop_disc == 0, total_missing = is.na(d_all$n_win))
+
+## Model A table: one row per block
+d_blk <- d_all %>%
+  filter(arm %in% arm_labels, !is.na(block)) %>%
+  distinct(sample, genome, chr, gchr, block, arm, rec_z, te_pct, indel_dens,
+           Compared_clade, n_disc, n_win, prop_disc) %>%
+  group_by(sample, genome, chr, gchr, block, arm, rec_z, te_pct, indel_dens) %>%
+  summarise(n_disc    = sum(n_disc, na.rm = TRUE),
+            n_win     = suppressWarnings(max(n_win, na.rm = TRUE)),
+            prop_disc = sum(prop_disc, na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(n_win = ifelse(is.finite(n_win), n_win, NA))
+
+#Checks
+stopifnot(!any(duplicated(d_blk[c("genome", "chr", "block")])))
+summary(d_blk$prop_disc)                    # must stay within 0..1
+mean(d_blk$prop_disc == 0) 
+
+## Model B table: one row per block x donor clade with fdM
+#Model B asks: WHERE discordance occurs, which regions show a stronger SNP-based introgression signal? It is conditional on discordance > 0 and is not a test of where discordance occurs (that is model A).
+
+d_fdm <- d_all %>%
+  filter(arm %in% arm_labels, !is.na(fdm), !is.na(block)) %>%
+  mutate(Compared_clade = factor(Compared_clade),
+         block_id = factor(paste(gchr, block, sep = ":"))) %>%
+  droplevels()
+
+d_fdm %>% count(sample, Compared_clade)
+cat("Genomes with fdM:", levels(d_fdm$genome), "\n")
+
+# =================================================================
+# STEP 4: FACTORS, STANDARDISATION, EXPLORATION
+# =================================================================
+
+zs <- function(x) as.numeric(scale(x))
+all_pred <- c("rec_z", "te_pct", "indel_dens")
+
+d_blk <- d_blk %>%
+  mutate(arm = factor(ifelse(arm == arm_labels["p"], "p", "q"), levels = c("q", "p")),
+         block_id = factor(paste(gchr, block, sep = ":"))) %>%
+  group_by(genome) %>%
+  mutate(across(all_of(all_pred),
+                ~ zs(if (cur_column() %in% skewed) log1p(.x) else .x),
+                .names = "{.col}_s")) %>%
+  ungroup() %>%
+  mutate(pos = factor(block, levels = sort(unique(block)))) %>%
+  filter(if_all(c(rec_z_s, te_pct_s, indel_dens_s), ~ !is.na(.x)))
+
+d_fdm <- d_fdm %>%
+  select(-any_of(c("arm"))) %>%
+  inner_join(d_blk %>% select(block_id, arm, pos, ends_with("_s")), by = "block_id") %>%
+  group_by(genome, Compared_clade) %>%
+  mutate(disc_clade_s = zs(prop_disc)) %>%
+  ungroup()
+
+## Correlation between predictors and diagnostic plots
+round(cor(d_blk[paste0(all_pred, "_s")], method = "spearman"), 2)
+
+##Plots for Model A table
+p_hist <- d_blk %>% pivot_longer(all_of(all_pred)) %>%
+  ggplot(aes(value)) + geom_histogram(bins = 50) + facet_wrap(~ name, scales = "free")
+p_hist
+
+p_along <- ggplot(d_blk, aes(block, prop_disc, colour = arm)) +
+  geom_point(size = 0.3, alpha = 0.3) +
+  geom_smooth(se = FALSE, span = 0.3, method = "loess", formula = y ~ x) +
+  facet_wrap(~ genome) + labs(x = "Block", y = "Proportion discordant windows")
+p_along
+
+p_raw <- d_blk %>% pivot_longer(all_of(all_pred)) %>%
+  ggplot(aes(value, prop_disc, colour = arm)) +
+  geom_point(alpha = 0.1, size = 0.4) +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE) +
+  facet_grid(sample ~ name, scales = "free_x")
+p_raw
+
+##Plots for Model B table
+p_along_fdm <- ggplot(d_fdm, aes(block, prop_fdm, colour = arm)) +
+  geom_point(size = 0.3, alpha = 0.3) +
+  geom_smooth(se = FALSE, span = 0.3, method = "loess", formula = y ~ x) +
+  facet_wrap(~ genome) + labs(x = "Block", y = "% high-fdM bins")
+p_along_fdm
+
+## How noisy is fdM
+if (exists("fdm_win")) {
+
+  fw <- fdm_win %>%
+    filter(!is.na(Value)) %>%
+    mutate(win_len = end - start,
+           lo = Value < -thr,
+           arm = case_when(
+             is.na(centromere_start)                         ~ "no centromere",
+             end >= centromere_start & end <= centromere_end ~ "centromere",
+             end <  centromere_start                         ~ "p",
+             end >  centromere_end                           ~ "q")) %>%
+    semi_join(d_fdm %>% distinct(Focal_genome   = as.character(sample),
+                                 Compared_clade = as.character(Compared_clade)),
+              by = c("Focal_genome", "Compared_clade"))
+  cat("fdM windows checked:", nrow(fw), "| trios:", n_distinct(fw$trio), "\n")
+
+  ## 3b.1 Threshold, signal vs noise and window coverage per trio ----
+  trio_tab <- fw %>%
+    group_by(trio, Focal_genome, Compared_genome) %>%
+    summarise(windows = n(), thr = first(thr),
+              mean_fdM = mean(Value), sd_fdM = sd(Value),
+              share_hi = mean(hi), share_lo = mean(lo),
+              noise_share = round(mean(lo) / pmax(mean(hi), 1e-6), 2),
+              share_hi_run = mean(hi_run),
+              median_len_kb = median(win_len) / 1e3,
+              covered_Mb = sum(win_len) / 1e6,
+              duplicated = sum(duplicated(paste(Chr, start, end))),
+              .groups = "drop")
+  print(trio_tab, n = Inf)
+  ## more windows for Til = shorter windows (more SNPs per kb), as long as
+  ## covered_Mb is similar and duplicated = 0
+
+  ## 3b.2 By window length ----
+  fw %>%
+    mutate(len_class = cut(win_len, c(0, 1e4, 2e4, 5e4, Inf),
+                           labels = c("<10kb", "10-20kb", "20-50kb", ">50kb"))) %>%
+    group_by(len_class) %>%
+    summarise(windows = n(), mean_fdM = mean(Value),
+              share_hi = mean(hi), share_lo = mean(lo),
+              share_hi_run = mean(hi_run), .groups = "drop") %>%
+    print()
+
+  ## 3b.3 Do high-fdM windows come in tracts? ----
+  ## hi followed by hi much more often than lo by lo = real tracts
+  fw %>%
+    arrange(trio, Chr, start) %>%
+    group_by(trio, Chr) %>%
+    mutate(next_hi = dplyr::lead(hi), next_lo = dplyr::lead(lo)) %>%
+    ungroup() %>%
+    filter(!is.na(next_hi)) %>%
+    summarise(next_hi_given_hi = mean(next_hi[hi]), next_hi_overall = mean(next_hi),
+              next_lo_given_lo = mean(next_lo[lo]), next_lo_overall = mean(next_lo)) %>%
+    print()
+
+  ## 3b.4 Signal vs noise by arm ----
+  fw %>%
+    filter(arm %in% c("p", "q")) %>%
+    group_by(Focal_genome, arm) %>%
+    summarise(windows = n(),
+              share_hi = mean(hi), share_lo = mean(lo),
+              noise_share = round(mean(lo) / pmax(mean(hi), 1e-6), 2),
+              share_hi_run = mean(hi_run), .groups = "drop") %>%
+    print(n = Inf)
+
+  ## share of all high-fdM windows that lie on the p arm vs share of all windows
+  fw %>%
+    filter(arm %in% c("p", "q")) %>%
+    group_by(Focal_genome) %>%
+    summarise(p_share_all_windows = mean(arm == "p"),
+              p_share_hi          = mean(arm[hi] == "p"),
+              p_share_hi_run      = mean(arm[hi_run] == "p"), .groups = "drop") %>%
+    print()
+
+  ## 3b.5 Consistency of fdm_final with the windows ----
+  ## share of high bins should be similar to (somewhat above) the share of high windows
+  if (exists("fdm_final")) {
+    fw %>% group_by(Focal_genome, Compared_clade) %>%
+      summarise(share_hi_windows = mean(hi), .groups = "drop") %>%
+      left_join(fdm_final %>%
+                  group_by(Focal_genome, Compared_clade = as.character(Compared_clade)) %>%
+                  summarise(share_hi_bins = sum(n_hi_bins) / sum(n_bins), .groups = "drop"),
+                by = c("Focal_genome", "Compared_clade")) %>%
+      print()
+  }
+
+} else {
+  message("fdm_win not found: fdM window checks skipped.")
+}
+
+## Node discordance by number of introgressed bins in the block 
+d_fdm %>%
+  mutate(fdm_hits = cut(fdm, c(-Inf, 0, 1, 3, Inf), labels = c("0", "1", "2-3", "4+"))) %>%
+  group_by(sample, arm, fdm_hits) %>%
+  summarise(blocks = n(), mean_disc = mean(prop_disc), .groups = "drop") %>%
+  print(n = Inf)
+
+## agreement: discordance vs fdM 
+rho_tab <- d_fdm %>%
+  group_by(sample, genome, Compared_clade, arm) %>%
+  summarise(rho = suppressWarnings(cor(prop_disc, (fdm*100)/n_win_fdm, method = "spearman")),
+            n = n(), .groups = "drop")
+print(rho_tab, n = Inf)
+
+
+p_rho <- ggplot(rho_tab, aes(arm, rho)) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_line(aes(group = interaction(genome, Compared_clade)), colour = "grey70") +
+  geom_point(aes(colour = sample)) +
+  labs(y = "Spearman rho (discordance vs fdM, same clade)")
+p_rho
+
+## Check if the correlation differs between p and q arms
+mbb_index <- function(n, L) {
+  L <- min(L, n)
+  starts <- sample(seq_len(n - L + 1), ceiling(n / L), replace = TRUE)
+  unlist(lapply(starts, function(s) s:(s + L - 1)))[seq_len(n)]
+}
+rho_diff <- function(dd) {
+  r <- dd %>% group_by(genome, Compared_clade, arm) %>%
+    summarise(rho = suppressWarnings(cor(prop_disc, prop_fdm, method = "spearman")),
+              .groups = "drop") %>%
+    group_by(arm) %>% summarise(m = mean(rho, na.rm = TRUE))
+  r$m[r$arm == "q"] - r$m[r$arm == "p"]
+}
+d_fdm <- d_fdm %>% arrange(gchr, Compared_clade, block)
+obs_diff  <- rho_diff(d_fdm)
+boot_diff <- replicate(B_boot, {
+  d_fdm %>% group_by(gchr, Compared_clade, arm) %>%
+    slice(mbb_index(n(), L_boot)) %>% ungroup() %>% rho_diff()
+})
+cat("Mean rho q - p:", round(obs_diff, 3), " 95% CI:",
+    round(quantile(boot_diff, c(0.025, 0.975), na.rm = TRUE), 3), "\n")
+
+## Agreement in a mixed model
+m_agree <- glmmTMB(prop_fdm ~ disc_clade_s * arm + sample + (1 | Compared_clade) +
+                     (1 | chr) + (1 | gchr), data = d_fdm)
+summary(m_agree)
+## disc_clade_s      = agreement on the q arm (positive = both measures agree)
+## disc_clade_s:armp = change in agreement on the p arm
+
+m_agree_sp <- glmmTMB(prop_fdm ~ disc_clade_s * arm * sample + (1 | Compared_clade) +
+                        (1 | chr) + (1 | gchr), data = d_fdm)
+anova(m_agree, m_agree_sp)
+summary(m_agree_sp)$coefficients$cond[grep("disc_clade_s",
+                                            rownames(summary(m_agree_sp)$coefficients$cond)), ]
+
+# =================================================================
+# STEP 5: Define model helpers
+# =================================================================
+arm_int <- "arm * (rec_z_s + te_pct_s + indel_dens_s)"
+rhs <- list(
+  m0    = c("sample"),                                              # species only
+  m1    = c("sample", "arm"),                                       # + arm
+  m2    = c("sample", "arm", "rec_z_s"),                            # + recombination
+  m3_te = c("sample", "arm", "rec_z_s", "te_pct_s"),                # + repeats/TEs only
+  m3_sv = c("sample", "arm", "rec_z_s", "indel_dens_s"),            # + SVs only
+  m3    = c("sample", "arm", "rec_z_s", "te_pct_s", "indel_dens_s"),# + both
+  m4    = c("sample", arm_int),                                     # + effects differ by arm
+  m5    = c("sample", arm_int, "rec_z_s:sample")                    # + rec effect differs by species
+)
+
+#Glue the response term with with fixed term and random term
+make_f <- function(resp, terms, re)
+  as.formula(paste(resp, "~", paste(c(terms, re), collapse = " + ")))
+
+#This function decides random effects, it decides with random intercept to keep:
+#Model A candidate random intercepts are genome, chr and gchr; 
+#Model B andidate random intercepts are Compared_clade, chr, gchr and block_id - weighting in Model B is n_win_fdm
+
+prune_re <- function(resp, re, family, data, terms = rhs$m3) {
+  m  <- glmmTMB(make_f(resp, terms, re), family = family, data = data, weights = .w)
+  sd <- vapply(VarCorr(m)$cond, function(v) unname(attr(v, "stddev")[1]), numeric(1))
+  ref <- if (family(m)$family == "gaussian") sigma(m) else pi / sqrt(3)
+  print(round(cbind(SD = sd, relative_to_residual = sd / ref), 4))
+  keep <- names(sd)[sd > re_min_rel * ref]
+  if (length(keep) == 0) {
+    cat("No random intercept is needed (all ~0): fitting without random effects\n")
+    return(character(0))
+  }
+  re_new <- paste0("(1 | ", keep, ")")
+  cat("Random intercepts kept:", re_new, "\n")
+  re_new
+}
+
+#This function fits the models above
+fit_series <- function(resp, re, family, data) {
+  fits <- lapply(rhs, function(x) glmmTMB(make_f(resp, x, re), family = family,
+                                          data = data, weights = .w))
+  tab <- data.frame(model = names(fits),
+                    AIC   = sapply(fits, AIC),
+                    df    = sapply(fits, function(m) attr(logLik(m), "df")),
+                    converged = sapply(fits, function(m) isTRUE(m$sdr$pdHess)))
+  tab$dAIC <- tab$AIC - min(tab$AIC[tab$converged], na.rm = TRUE)
+  list(fits = fits, aic = tab)
+}
+
+#TEs vs SVs: what each explains alone (vs m2) and beyond the other (vs m3).
+te_vs_sv <- function(series) {
+  f <- series$fits
+  lrt <- function(small, big) anova(small, big)$`Pr(>Chisq)`[2]
+  data.frame(
+    comparison = c("TE alone (m2 -> m3_te)", "SV alone (m2 -> m3_sv)",
+                   "TE beyond SV (m3_sv -> m3)", "SV beyond TE (m3_te -> m3)"),
+    dAIC = round(c(AIC(f$m2) - AIC(f$m3_te), AIC(f$m2) - AIC(f$m3_sv),
+                   AIC(f$m3_sv) - AIC(f$m3), AIC(f$m3_te) - AIC(f$m3)), 1),
+    p_LRT = signif(c(lrt(f$m2, f$m3_te), lrt(f$m2, f$m3_sv),
+                     lrt(f$m3_sv, f$m3), lrt(f$m3_te, f$m3)), 3))
+}
+
+#This function picks best model
+pick_best <- function(series) {
+  ok <- series$aic[series$aic$converged, ]
+  ok$model[which.min(ok$AIC)]
+}
+key_terms <- c("rec_z_s", "te_pct_s", "indel_dens_s", "armp",
+               paste0("armp:", c("rec_z_s", "te_pct_s", "indel_dens_s")))
+
+#This function pulls out coefficients for comparisons plots
+get_terms <- function(m, label) broom.mixed::tidy(m, effects = "fixed", conf.int = TRUE) %>%
+  filter(term %in% key_terms) %>% mutate(response = label)
+
+# =================================================================
+# STEP 6: Run model A - check factors impacting phylogenetic discordance
+# =================================================================
+## So I am using proportion because blocks without discordance dont have the total number of windows wtihin those blocks. Therefore I am using ordered beta binomial GLMM. In case I decide later to replace poroportion with counts I will keep that na option.
+
+use_counts <- TRUE          # used later (GAM for A)
+
+dA <- d_blk %>%
+  filter(n_win > 0) %>%
+  group_by(sample, chr, block, arm) %>%
+  summarise(n_disc = sum(n_disc), n_win = sum(n_win),
+            across(c(rec_z_s, te_pct_s, indel_dens_s), mean),
+            .groups = "drop") %>%
+  mutate(schr      = factor(paste(sample, chr, sep = ":")),       # chromosome of a genome
+         block_id  = factor(paste(sample, chr, block, sep = ":")),
+         pos       = factor(block),
+         prop_disc = n_disc / n_win,
+         .w = 1)
+
+respA <- "cbind(n_disc, n_win - n_disc)"; famA <- betabinomial()
+cat("Model A response:", respA, "\n")
+
+reA <- prune_re(respA, c("(1 | chr)", "(1 | schr)"), famA, dA)
+A   <- fit_series(respA, reA, famA, dA)
+A$aic
+
+anova(A$fits$m1, A$fits$m2)   # recombination?
+anova(A$fits$m2, A$fits$m3)   # repeats/SVs beyond recombination?
+te_vs_sv(A)                   # TEs vs SVs: alone and beyond each other
+cor(dA$te_pct_s, dA$indel_dens_s, method = "spearman")   # how much they overlap
+anova(A$fits$m3, A$fits$m4)   # effects differ between arms?
+anova(A$fits$m4, A$fits$m5)   # recombination effect differs among species?
+
+bestA_name <- pick_best(A)     # override by hand if needed, e.g. "m4"
+bestA <- A$fits[[bestA_name]]
+cat("Model A, best:", bestA_name, "\n"); summary(bestA)
+
+## Autocorrelation along the chromosomes (sensitivity)
+mA_ar1 <- glmmTMB(make_f(respA, rhs[[bestA_name]], c(reA, "ar1(pos + 0 | schr)")),
+                  family = famA, data = dA)
+VarCorr(mA_ar1)
+c(dispersion_without_ar1 = sigma(bestA), dispersion_with_ar1 = sigma(mA_ar1))
+round(cbind(no_ar1 = fixef(bestA)$cond, ar1 = fixef(mA_ar1)$cond), 3)
+
+#Residual spatial autocorrelation between neighbouring blocks was low (AR1 correlation = 0.08), and including an AR1 term did not change the direction or significance of any effect.
+
+# =================================================================
+# STEP 7: Model B - share of introgressed (fdM) bins per block
+# =================================================================
+
+## predictors per sample x chr x block (mean of the two haplotypes, already scaled)
+pred_s <- d_blk %>%
+  group_by(sample, chr, block, arm) %>%
+  summarise(across(c(rec_z_s, te_pct_s, indel_dens_s), mean), .groups = "drop") %>%
+  mutate(sample = as.character(sample), chr = as.character(chr))
+
+dB <- fdm_final %>%
+  filter(chr_category == "acrocentrics", block != 26, n_bins > 0) %>%
+  transmute(sample = Focal_genome, chr = as.character(Chr), block = as.numeric(block),
+            Compared_clade = as.character(Compared_clade),
+            n_hi = n_hi_bins, n_bins) %>%
+  inner_join(pred_s, by = c("sample", "chr", "block")) %>%
+  mutate(sample         = factor(sample),
+         chr            = factor(chr),
+         Compared_clade = factor(Compared_clade),
+         schr           = factor(paste(sample, chr, sep = ":")),
+         block_id       = factor(paste(sample, chr, block, sep = ":")),   # same block, all clades
+         pos            = factor(block),
+         .w             = 1) %>%
+  droplevels()
+
+stopifnot(!any(duplicated(dB[c("sample", "Compared_clade", "chr", "block")])))
+dB %>% count(sample, Compared_clade)
+mean(dB$n_hi == 0)                       # share of blocks without high-fdM bins
+summary(dB$n_bins)
+
+respB <- "cbind(n_hi, n_bins - n_hi)"
+famB  <- betabinomial()
+
+reB <- prune_re(respB, c("(1 | Compared_clade)", "(1 | chr)", "(1 | schr)", "(1 | block_id)"),
+                famB, dB)
+B   <- fit_series(respB, reB, famB, dB)
+B$aic
+
+anova(B$fits$m1, B$fits$m2); anova(B$fits$m2, B$fits$m3)
+te_vs_sv(B)
+anova(B$fits$m3, B$fits$m4); anova(B$fits$m4, B$fits$m5)
+
+bestB_name <- pick_best(B)
+bestB <- B$fits[[bestB_name]]
+cat("Model B, best:", bestB_name, "\n"); summary(bestB)
+
+# =================================================================
+# STEP 8: Diagnostics
+# =================================================================
+check_model <- function(m, data, label) {
+  cat("\n====", label, "====\n")
+  print(c(converged = isTRUE(m$sdr$pdHess),
+          singular  = performance::check_singularity(m)))
+  sim <- simulateResiduals(m, n = 500)
+  pdf(file.path(fig_dir, paste0("GLMM_08_dharma_", label, ".pdf")), width = 10, height = 5)
+  plot(sim)
+  for (v in c("rec_z_s", "te_pct_s", "indel_dens_s")) plotResiduals(sim, form = data[[v]], xlab = v)
+  plotResiduals(sim, form = data$arm, xlab = "arm")
+  plotResiduals(sim, form = data$sample, xlab = "sample")
+  dev.off()
+  print(testDispersion(sim, plot = FALSE))
+  invisible(sim)
+}
+simA <- check_model(bestA, dA, "modelA_discordance")
+testZeroInflation(simA, plot = FALSE)
+simB <- check_model(bestB, dB, "modelB_fdM")
+testZeroInflation(simB, plot = FALSE)
+
+performance::check_collinearity(A$fits$m3)   # VIF > 5 is a warning sign
+performance::check_collinearity(B$fits$m3)
+
+# =================================================================
+# STEP 9: Summarise results
+# =================================================================
+
+coefA <- broom.mixed::tidy(bestA, effects = "fixed", conf.int = TRUE) %>%
+  mutate(OR = exp(estimate), OR_low = exp(conf.low), OR_high = exp(conf.high))
+coefB <- broom.mixed::tidy(bestB, effects = "fixed", conf.int = TRUE) %>%
+  mutate(OR = exp(estimate), OR_low = exp(conf.low), OR_high = exp(conf.high))
+coefA; coefB
+
+## Both models side by side (both on the logit scale)
+cmp <- bind_rows(get_terms(bestA, "A: node discordance"), get_terms(bestB, "B: high-fdM bins"))
+p_cmp <- ggplot(cmp, aes(statistic, term, colour = response)) +
+  geom_vline(xintercept = 0) + geom_vline(xintercept = c(-1.96, 1.96), linetype = 3) +
+  geom_point(position = position_dodge(width = 0.5), size = 2.5) +
+  labs(x = "z value (estimate / SE)", y = NULL)
+p_cmp
+ggsave("../Figures/GLMM_09_best_models_coef_estimates.pdf", p_cmp, width = 9, height = 4)
+
+##Importance of each predictor (drop it and test)
+drop1(A$fits$m3, test = "Chisq")
+drop1(B$fits$m3, test = "Chisq")
+
+#Variance explained
+tryCatch(performance::r2(bestA), error = function(e) e)
+tryCatch(performance::r2(bestB), error = function(e) e)
+#Fixed effects (species, arm, recombination, TE, SV) explain about 8.5% of variance; total variance explained is 49.7%
+
+##Effect plots
+eff_plots <- function(m, ylab) {
+  vars <- c(rec_z_s = "Recombination", te_pct_s = "Repeats/TEs", indel_dens_s = "SV density")
+  vars <- vars[names(vars) %in% all.vars(formula(m))]
+  plots <- lapply(seq_along(vars), function(i)
+    plot(ggpredict(m, terms = c(paste0(names(vars)[i], " [all]"), "arm"))) +
+      labs(title = vars[[i]], y = if (i == 1) ylab else NULL))
+  wrap_plots(plots, nrow = 1)
+}
+p_effA <- eff_plots(bestA, "Proportion discordant")
+p_effB <- eff_plots(bestB, "Proportion high-fdM bins")
+p_effA / p_effB
+ggsave("../Figures/GLMM_10_effect_plots_A_top_B_bottom.pdf", p_effA / p_effB, width = 20, height = 8)
+
+# =================================================================
+# STEP 10: Robustness
+# =================================================================
+#Subsampling species, chromosomes and chromosome arm
+robust_fit <- function(dataA, dataB, label, terms = rhs$m3) {
+  dataA <- droplevels(dataA); dataB <- droplevels(dataB)
+  bind_rows(
+    get_terms(glmmTMB(make_f(respA, terms, reA), family = famA, data = dataA, weights = .w),
+              "A: node discordance"),
+    get_terms(glmmTMB(make_f(respB, terms, reB), family = famB, data = dataB, weights = .w),
+              "B: high-fdM bins")
+  ) %>% mutate(check = label)
+}
+
+rob <- bind_rows(
+  robust_fit(dA, dB, "all data"),
+  robust_fit(filter(dA, arm == "q"), filter(dB, arm == "q"), "q arm only",
+             terms = setdiff(rhs$m3, "arm"))
+)
+for (sp in levels(dA$sample)) {
+  dA_s <- filter(dA, sample != sp); dB_s <- filter(dB, sample != sp)
+  if (n_distinct(dB_s$sample) >= 2)
+    rob <- bind_rows(rob, robust_fit(dA_s, dB_s, paste("without", sp)))
+}
+for (ch in levels(dA$chr)) {
+  rob <- bind_rows(rob, robust_fit(filter(dA, chr != ch), filter(dB, chr != ch),
+                                   paste("without chr", ch)))
+}
+
+p_rob <- rob %>% filter(term %in% c("rec_z_s", "te_pct_s", "indel_dens_s")) %>%
+  mutate(type = case_when(grepl("^without chr", check) ~ "leave one chromosome out",
+                          grepl("^without", check)     ~ "leave one species out",
+                          TRUE ~ check)) %>%
+  ggplot(aes(statistic, term, colour = type)) +
+  geom_vline(xintercept = 0) + geom_vline(xintercept = c(-1.96, 1.96), linetype = 3) +
+  geom_point(position = position_jitter(height = 0.15), alpha = 0.7) +
+  facet_wrap(~ response) + labs(x = "z value", y = NULL, colour = NULL)
+p_rob
+ggsave("../Figures/GLMM_11_robustness.pdf", p_rob, width = 10, height = 4)
+
+##Circular shift permutation that takes fuck loads of time
+circ_shift <- function(x) {
+  n <- length(x); if (n < 10) return(sample(x))
+  k <- sample(seq(ceiling(n * 0.1), floor(n * 0.9)), 1)
+  x[((seq_len(n) + k - 1) %% n) + 1]
+}
+perm_test <- function(var, n_perm = N_perm) {
+  obs <- c(A = fixef(A$fits$m3)$cond[[var]], B = fixef(B$fits$m3)$cond[[var]])
+  null <- t(replicate(n_perm, {
+    shifted <- pred_s %>% arrange(sample, chr, block) %>% group_by(sample, chr) %>%
+      mutate(new = circ_shift(.data[[var]])) %>% ungroup() %>%
+      transmute(block_id = paste(sample, chr, block, sep = ":"), new)
+    a <- dA %>% mutate(block_id = as.character(block_id)) %>%
+      left_join(shifted, by = "block_id") %>% mutate(!!var := new)
+    b <- dB %>% mutate(block_id = as.character(block_id)) %>%
+      left_join(shifted, by = "block_id") %>% mutate(!!var := new)
+    mA <- try(glmmTMB(make_f(respA, rhs$m3, reA), family = famA, data = a, weights = .w), silent = TRUE)
+    mB <- try(glmmTMB(make_f(respB, rhs$m3, reB), family = famB, data = b, weights = .w), silent = TRUE)
+    c(A = if (inherits(mA, "try-error")) NA else fixef(mA)$cond[[var]],
+      B = if (inherits(mB, "try-error")) NA else fixef(mB)$cond[[var]])
+  }))
+  p <- sapply(c("A", "B"), function(r)
+    (sum(abs(null[, r]) >= abs(obs[r]), na.rm = TRUE) + 1) / (sum(!is.na(null[, r])) + 1))
+  list(var = var, obs = obs, null = null, p = p)
+}
+perms <- lapply(c("rec_z_s", "te_pct_s", "indel_dens_s"), perm_test)   # slow
+t(sapply(perms, function(p) c(var = p$var, p_A = round(p$p[["A"]], 4), p_B = round(p$p[["B"]], 4))))
+
+pdf("../Figures/GLMM_12_permutation_nulls.pdf", width = 12, height = 7)
+par(mfrow = c(2, length(perms)))
+for (r in c("A", "B")) for (pt in perms) {
+  hist(pt$null[, r], breaks = 30, main = paste(r, pt$var), xlab = "Null estimates",
+       xlim = range(c(pt$null[, r], pt$obs[[r]]), na.rm = TRUE))
+  abline(v = pt$obs[[r]], col = "red", lwd = 2)
+}
+dev.off()
+
+##Non-linearity check with GAMs
+gam_rhs_A <- paste(c("s(rec_z_s, k = 5)", "s(te_pct_s, k = 5)", "s(indel_dens_s, k = 5)",
+                     "arm", "sample", "s(chr, bs = 're')", "s(schr, bs = 're')"), collapse = " + ")
+gA <- gam(as.formula(paste(respA, "~", gam_rhs_A)), family = quasibinomial(),
+          data = dA, method = "REML")
+
+gam_rhs_B <- paste(c(gam_rhs_A, "s(Compared_clade, bs = 're')"), collapse = " + ")
+gB <- gam(as.formula(paste(respB, "~", gam_rhs_B)), family = quasibinomial(),
+          data = dB, method = "REML")
+summary(gA); summary(gB)     # edf ~1 = linear; edf > 2 = clearly curved
+
+pdf("../Figures/GLMM_13_gam_smooths.pdf", width = 12, height = 8)
+par(mfrow = c(2, 3))
+for (i in 1:3) plot(gA, select = i, shade = TRUE, main = "A: node discordance")
+for (i in 1:3) plot(gB, select = i, shade = TRUE, main = "B: high-fdM bins")
+dev.off()
+
+# =================================================================
+# STEP 11: SUPPORTED DISCORDANCE (node discordance AND fdM towards the same clade)
+# =================================================================
+
+thr_disc <- 5    # % discordant windows towards the clade
+thr_fdm  <- 5    # % introgressed fdM bins with the clade
+
+## discordant windows per sample x clade x block (haplotypes summed)
+disc_clade <- d_all %>%
+  filter(!is.na(Compared_clade), arm %in% arm_labels) %>%
+  distinct(sample, genome, chr, block, Compared_clade, n_disc) %>%
+  group_by(sample, chr, block, Compared_clade) %>%
+  summarise(n_disc_clade = sum(n_disc, na.rm = TRUE), .groups = "drop") %>%
+  mutate(across(c(sample, chr, Compared_clade), as.character))
+
+## every block x clade with fdM data, discordance 0 where none
+dS <- dB %>%
+  mutate(across(c(sample, chr, Compared_clade), as.character)) %>%
+  left_join(disc_clade, by = c("sample", "chr", "block", "Compared_clade")) %>%
+  left_join(dA %>% transmute(sample = as.character(sample), chr = as.character(chr), block, n_win),
+            by = c("sample", "chr", "block")) %>%
+  filter(!is.na(n_win), n_win > 0) %>%
+  mutate(n_disc_clade = coalesce(n_disc_clade, 0),
+         disc_pct = 100 * n_disc_clade / n_win,
+         fdm_pct  = 100 * n_hi / n_bins,
+         disc_hi  = disc_pct > thr_disc,
+         fdm_hi   = fdm_pct  > thr_fdm,
+         category = factor(case_when(disc_hi & fdm_hi ~ "supported",
+                                     disc_hi           ~ "discordance only",
+                                     fdm_hi            ~ "fdM only",
+                                     TRUE              ~ "neither"),
+                           levels = c("neither", "discordance only", "fdM only", "supported")),
+         sample = factor(sample), chr = factor(chr), Compared_clade = factor(Compared_clade),
+         schr = factor(paste(sample, chr, sep = ":")),
+         .w = 1)
+
+
+## how many blocks in each category (need enough "supported" blocks to model)
+dS %>% count(sample, Compared_clade, arm, category) %>%
+  tidyr::pivot_wider(names_from = category, values_from = n, values_fill = 0) %>%
+  print(n = Inf)
+
+## do the two methods agree more than by chance? (odds ratio > 1 = yes)
+with(dS, fisher.test(table(disc_hi, fdm_hi)))
+
+## ---- 11.1 Overall: what predicts high discordance? (all blocks) ----
+re_S <- c("(1 | Compared_clade)", "(1 | chr)", "(1 | schr)")
+m_disc_hi <- glmmTMB(make_f("disc_hi", rhs$m3, re_S), family = binomial(), data = dS)
+
+## ---- 11.2 Key test: among high-discordance blocks, what predicts fdM support? ----
+dS_disc   <- droplevels(filter(dS, disc_hi))
+m_support <- glmmTMB(make_f("fdm_hi", rhs$m3, re_S), family = binomial(), data = dS_disc)
+
+c(disc_hi = isTRUE(m_disc_hi$sdr$pdHess), support = isTRUE(m_support$sdr$pdHess))
+
+n_disc_blocks <- sum(dS$disc_hi)
+n_supported   <- sum(dS$category == "supported")
+
+labs_pred <- c(rec_z_s = "Recombination", te_pct_s = "Repeats/TEs",
+               indel_dens_s = "SV density", armp = "p arm (vs q)")
+
+or_tab <- bind_rows(
+  broom.mixed::tidy(m_disc_hi, effects = "fixed", conf.int = TRUE) %>%
+    mutate(model = "Discordance (all blocks)"),
+  broom.mixed::tidy(B$fits$m3, effects = "fixed", conf.int = TRUE) %>%
+    mutate(model = "fdM introgression (all blocks, Model B)"),
+  broom.mixed::tidy(m_support, effects = "fixed", conf.int = TRUE) %>%
+    mutate(model = "fdM support | discordance")) %>%
+  filter(term %in% names(labs_pred)) %>%
+  mutate(OR = exp(estimate), OR_low = exp(conf.low), OR_high = exp(conf.high),
+         term  = factor(term, levels = rev(names(labs_pred))),
+         model = factor(model, levels = c("Discordance (all blocks)",
+                                          "fdM introgression (all blocks, Model B)",
+                                          "fdM support | discordance")))
+
+p_main <- ggplot(or_tab, aes(OR, term, colour = model)) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  geom_pointrange(aes(xmin = OR_low, xmax = OR_high),
+                  position = position_dodge(width = 0.6), size = 0.4) +
+  scale_x_log10() +
+  scale_y_discrete(labels = labs_pred) +
+  scale_colour_manual(values = c("grey40", "steelblue", "firebrick")) +
+  guides(colour = guide_legend(ncol = 1)) +
+  labs(x = "Odds ratio per SD (95% CI, log scale)", y = NULL, colour = NULL,
+       caption = paste0("Grey, red: binomial GLMMs (block > ", thr_disc, "% discordant; > ", thr_fdm,
+                        "% high-fdM bins among discordant blocks). ",
+                        "Blue: beta-binomial GLMM of the share of high-fdM bins per block. ",
+                        n_disc_blocks, " discordant blocks, ", n_supported, " supported.")) +
+  theme(legend.position = "top")
+p_main
+
+## Supplement: full fixed-effect table
+tab_fixed <- bind_rows(
+  broom.mixed::tidy(m_disc_hi, effects = "fixed", conf.int = TRUE) %>% mutate(model = "Discordance (all blocks)"),
+  broom.mixed::tidy(m_support, effects = "fixed", conf.int = TRUE) %>% mutate(model = "fdM support | discordance")) %>%
+  transmute(model, term,
+            estimate = round(estimate, 3), SE = round(std.error, 3),
+            z = round(statistic, 2), p = signif(p.value, 3),
+            OR = round(exp(estimate), 2),
+            OR_95CI = paste0(round(exp(conf.low), 2), "-", round(exp(conf.high), 2)))
+tab_fixed
+
+## Supplement: model specification
+re_sd <- function(m) {
+  v <- VarCorr(m)$cond
+  if (length(v) == 0) return("none")
+  paste(sprintf("%s (SD = %.3f)", names(v),
+                vapply(v, function(x) attr(x, "stddev")[1], numeric(1))), collapse = "; ")
+}
+tab_spec <- tibble(
+  model          = c("Discordance (all blocks)", "fdM support | discordance"),
+  response       = c(paste0("discordance > ", thr_disc, "% (yes/no)"),
+                     paste0("high-fdM bins > ", thr_fdm, "% (yes/no)")),
+  family         = "binomial (logit)",
+  fixed_effects  = paste(rhs$m3, collapse = " + "),
+  random_effects = c(re_sd(m_disc_hi), re_sd(m_support)),
+  n_rows         = c(nobs(m_disc_hi), nobs(m_support)),
+  n_genomes      = c(n_distinct(dS$sample), n_distinct(dS$sample[dS$disc_hi])),
+  converged      = c(isTRUE(m_disc_hi$sdr$pdHess), isTRUE(m_support$sdr$pdHess)))
+tab_spec
+
+## Supplement: sensitivity to the thresholds
+fit_thr <- function(td, tf) {
+  d  <- dS %>% mutate(disc_hi = disc_pct > td, fdm_hi = fdm_pct > tf)
+  m1 <- glmmTMB(make_f("disc_hi", rhs$m3, re_S), family = binomial(), data = d)
+  m2 <- glmmTMB(make_f("fdm_hi",  rhs$m3, re_S), family = binomial(),
+                data = droplevels(filter(d, disc_hi)))
+  bind_rows(get_terms(m1, "Discordance (all blocks)"),
+            get_terms(m2, "fdM support | discordance")) %>%
+    filter(term %in% c("rec_z_s", "te_pct_s", "indel_dens_s")) %>%
+    mutate(thresholds = paste0(td, "% / ", tf, "%"))
+}
+sens <- bind_rows(lapply(c(5, 10, 20), function(t) fit_thr(t, t)))
+
+p_sens <- sens %>%
+  mutate(OR = exp(estimate), OR_low = exp(conf.low), OR_high = exp(conf.high)) %>%
+  ggplot(aes(OR, term, colour = thresholds)) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  geom_pointrange(aes(xmin = OR_low, xmax = OR_high), position = position_dodge(0.6), size = 0.3) +
+  scale_x_log10() +
+  scale_y_discrete(labels = labs_pred) +
+  facet_wrap(~ response) +
+  labs(x = "Odds ratio per SD (log scale)", y = NULL, colour = "discordance / fdM threshold")
+p_sens
+ggsave("../Figures/GLMM_FigS_supported_threshold_sensitivity.pdf", p_sens, width = 9, height = 3.5)
+
+## Do the effects differ between species?
+terms_sp  <- c("arm", "sample * (rec_z_s + te_pct_s + indel_dens_s)")
+m_disc_sp <- glmmTMB(make_f("disc_hi", terms_sp, re_S), family = binomial(), data = dS)
+m_sup_sp  <- glmmTMB(make_f("fdm_hi",  terms_sp, re_S), family = binomial(), data = dS_disc)
+anova(m_disc_hi, m_disc_sp)       # small p = effects differ between species
+anova(m_support, m_sup_sp)
+
+slope_by_sp <- function(m, var, label) {
+  b <- fixef(m)$cond; V <- vcov(m)$cond
+  bind_rows(lapply(levels(m$frame$sample), function(L) {
+    int <- paste0("sample", L, ":", var)
+    if (int %in% names(b)) {
+      est <- b[[var]] + b[[int]]; se <- sqrt(V[var, var] + V[int, int] + 2 * V[var, int])
+    } else {                                   # reference species
+      est <- b[[var]]; se <- sqrt(V[var, var])
+    }
+    data.frame(sample = L, term = var, estimate = est, se = se, model = label)
+  }))
+}
+vars_sp <- c("rec_z_s", "te_pct_s", "indel_dens_s")
+or_sp <- bind_rows(
+  bind_rows(lapply(vars_sp, slope_by_sp, m = m_disc_sp, label = "Discordance (all blocks)")),
+  bind_rows(lapply(vars_sp, slope_by_sp, m = m_sup_sp,  label = "fdM support | discordance"))) %>%
+  mutate(OR = exp(estimate), OR_low = exp(estimate - 1.96 * se), OR_high = exp(estimate + 1.96 * se),
+         term = factor(term, levels = rev(vars_sp)))
+
+p_main_sp <- ggplot(or_sp, aes(OR, term, colour = sample)) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  geom_pointrange(aes(xmin = OR_low, xmax = OR_high), position = position_dodge(0.6), size = 0.35) +
+  scale_x_log10() +
+  scale_y_discrete(labels = labs_pred) +
+  facet_wrap(~ model) +
+  labs(x = "Odds ratio per SD (95% CI, log scale)", y = NULL, colour = NULL) +
+  theme(legend.position = "top")
+p_main_sp
+ggsave("../Figures/Fig_supported_discordance_by_species.pdf", p_main_sp, width = 8, height = 3.5)
+
+## Numbers for the results text
+fmt_or <- function(m, tm) {
+  t <- broom.mixed::tidy(m, effects = "fixed", conf.int = TRUE) %>% filter(term == tm)
+  sprintf("OR = %.2f, 95%% CI %.2f-%.2f, p %s", exp(t$estimate), exp(t$conf.low), exp(t$conf.high),
+          ifelse(t$p.value < 0.001, "< 0.001", paste("=", signif(t$p.value, 2))))
+}
+fmt_lrt <- function(small, big) {
+  a <- anova(small, big)
+  sprintf("chi2(%d) = %.1f, p %s", a$`Chi Df`[2], a$Chisq[2],
+          ifelse(a$`Pr(>Chisq)`[2] < 0.001, "< 0.001", paste("=", signif(a$`Pr(>Chisq)`[2], 2))))
+}
+fmt_arm <- function(m, var) {          # effect on q arm and on p arm (= main + armp:var)
+  b <- fixef(m)$cond; V <- vcov(m)$cond; int <- paste0("armp:", var)
+  est <- b[[var]] + b[[int]]; se <- sqrt(V[var, var] + V[int, int] + 2 * V[var, int])
+  p <- 2 * pnorm(-abs(est / se))
+  c(q_arm = sprintf("OR = %.2f (%.2f-%.2f)", exp(b[[var]]), exp(b[[var]] - 1.96 * sqrt(V[var, var])),
+                    exp(b[[var]] + 1.96 * sqrt(V[var, var]))),
+    p_arm = sprintf("OR = %.2f (%.2f-%.2f), p %s", exp(est), exp(est - 1.96 * se), exp(est + 1.96 * se),
+                    ifelse(p < 0.001, "< 0.001", paste("=", signif(p, 2)))))
+}
+
+## [1] supported discordance: recombination and SV density
+c(n_discordant = n_disc_blocks, n_supported = n_supported)
+fmt_or(m_support, "rec_z_s"); fmt_or(m_support, "indel_dens_s"); fmt_or(m_support, "te_pct_s")
+
+## [2] each method alone
+fmt_or(B$fits$m3, "indel_dens_s"); fmt_or(B$fits$m3, "rec_z_s"); fmt_or(B$fits$m3, "te_pct_s")
+fmt_or(A$fits$m3, "indel_dens_s"); fmt_or(A$fits$m3, "rec_z_s"); fmt_or(A$fits$m3, "te_pct_s")
+
+## [3] arm differences
+m_support_arm <- glmmTMB(make_f("fdm_hi", rhs$m4, re_S), family = binomial(), data = dS_disc)
+fmt_lrt(m_support, m_support_arm)      # supported discordance
+fmt_lrt(B$fits$m3, B$fits$m4)          # fdM alone
+fmt_lrt(A$fits$m3, A$fits$m4)          # node discordance alone
+fmt_arm(B$fits$m4, "te_pct_s"); fmt_arm(B$fits$m4, "rec_z_s"); fmt_arm(B$fits$m4, "indel_dens_s")
+fmt_arm(m_support_arm, "te_pct_s"); fmt_arm(m_support_arm, "rec_z_s")
+
+## [4] repeat content and high-fdM bins by arm
+d_blk %>% group_by(arm) %>%
+  summarise(median_repeat_pct = median(te_pct), mean_repeat_pct = mean(te_pct), .groups = "drop")
+dB %>% group_by(arm) %>%
+  summarise(share_high_fdM_bins = sum(n_hi) / sum(n_bins), .groups = "drop")
+fmt_or(B$fits$m3, "armp")              # p vs q arm, adjusted for the predictors
+
+
+# =================================================================
+# STEP 12: NON-ACROCENTRIC CHROMOSOMES: 15-17, 18 AND Z
+# =================================================================
+## Same models as for the acrocentrics, with chromosome type (ctype) instead of arm.
+## Model A: haplotypes summed per sample x block (beta-binomial on counts).
+## Model B: share of introgressed fdM bins per sample x clade x block.
+
+admixed <- c("rPodRaf1", "rPodFil1", "rPodTil1")
+nc_chr  <- c("15", "16", "17", "18", "Z")
+
+type_of <- function(chr) dplyr::case_when(
+  chr %in% c("15", "16", "17") ~ "no_centromere",
+  chr == "18" ~ "chr18",
+  chr == "Z"  ~ "Z",
+  TRUE ~ NA_character_)
+type_levels <- c("no_centromere", "chr18", "Z")
+
+## Predictors per haplotype block
+combined_noacro <- summary_repeats_final %>%
+  filter(Focal_genome %in% admixed, Focal_chr %in% nc_chr) %>%
+  dplyr::rename(sample = Focal_genome, chr = Focal_chr) %>%
+  left_join(recomb_final %>% dplyr::select(sample, chr, block, RecombRate),
+            by = c("sample", "chr", "block")) %>%
+  left_join(kary_final %>% dplyr::select(sample = Focal_genome, chr, block, SVdensity),
+            by = c("sample", "chr", "block")) %>%
+  mutate(SVdensity = coalesce(SVdensity, 0))
+
+## Node discordance per haplotype block (same definition as combined2)
+disc_nc <- all_noncolinear %>%
+  filter(Focal_genome %in% admixed, Focal_chr %in% nc_chr) %>%
+  group_by(Focal_genome, Focal_hap, Focal_chr, block, window_description, Compared_clade) %>%
+  summarise(windows = n_distinct(Chromosome_Window_Start), .groups = "drop") %>%
+  group_by(Focal_genome, Focal_hap, Focal_chr, block) %>%
+  summarise(n_disc = sum(windows[window_description == "phylogenetically_discordant"]),
+            n_win  = sum(windows), .groups = "drop")
+
+## 12.3Standardise within haplotype genome, then sum haplotypes per sample
+d_blk_nc <- combined_noacro %>%
+  left_join(disc_nc, by = c("sample" = "Focal_genome", "Focal_hap",
+                            "chr" = "Focal_chr", "block")) %>%
+  filter(!is.na(n_win), n_win > 0) %>%
+  mutate(genome = paste(sample, Focal_hap, sep = "_h"),
+         rec_z = RecombRate, te_pct = covered_bases, indel_dens = SVdensity) %>%
+  group_by(genome) %>%
+  mutate(across(all_of(all_pred),
+                ~ zs(if (cur_column() %in% skewed) log1p(.x) else .x),
+                .names = "{.col}_s")) %>%
+  ungroup() %>%
+  filter(if_all(c(rec_z_s, te_pct_s, indel_dens_s), ~ !is.na(.x)))
+
+dA_nc <- d_blk_nc %>%
+  group_by(sample, chr, block) %>%
+  summarise(n_disc = sum(n_disc), n_win = sum(n_win),
+            across(c(rec_z, te_pct, indel_dens, rec_z_s, te_pct_s, indel_dens_s), mean),
+            .groups = "drop") %>%
+  mutate(block     = as.numeric(block),
+         ctype     = factor(type_of(chr), levels = type_levels),
+         sample    = factor(sample),
+         chr       = factor(chr),
+         schr      = factor(paste(sample, chr, sep = ":")),
+         block_id  = factor(paste(sample, chr, block, sep = ":")),
+         prop_disc = n_disc / n_win,
+         .w = 1) %>%
+  droplevels()
+
+stopifnot(!any(duplicated(dA_nc[c("sample", "chr", "block")])))
+table(dA_nc$sample, dA_nc$chr)
+dA_nc %>% group_by(ctype) %>%
+  summarise(blocks = n(), rec = mean(rec_z), te = mean(te_pct), sv = mean(indel_dens),
+            disc = sum(n_disc) / sum(n_win), .groups = "drop")
+
+## 12.4 fdM per sample x clade x block
+dB_nc <- fdm_final %>%
+  filter(Focal_genome %in% admixed, Chr %in% nc_chr, n_bins > 0) %>%
+  transmute(sample = Focal_genome, chr = as.character(Chr), block = as.numeric(block),
+            Compared_clade = as.character(Compared_clade),
+            n_hi = n_hi_bins, n_bins) %>%
+  inner_join(dA_nc %>% transmute(sample = as.character(sample), chr = as.character(chr), block,
+                                 ctype, rec_z_s, te_pct_s, indel_dens_s),
+             by = c("sample", "chr", "block")) %>%
+  mutate(sample         = factor(sample),
+         chr            = factor(chr),
+         Compared_clade = factor(Compared_clade),
+         schr           = factor(paste(sample, chr, sep = ":")),
+         block_id       = factor(paste(sample, chr, block, sep = ":")),
+         .w = 1) %>%
+  droplevels()
+
+stopifnot(!any(duplicated(dB_nc[c("sample", "Compared_clade", "chr", "block")])))
+table(dB_nc$sample, dB_nc$ctype)
+
+## 12.5 Models
+respA_nc <- "cbind(n_disc, n_win - n_disc)"; famA_nc <- betabinomial()
+respB_nc <- "cbind(n_hi, n_bins - n_hi)";    famB_nc <- betabinomial()
+
+terms_nc_main <- c("sample", "ctype", "rec_z_s", "te_pct_s", "indel_dens_s")
+terms_nc_int  <- c("sample", "ctype * (rec_z_s + te_pct_s + indel_dens_s)")
+
+reA_nc <- prune_re(respA_nc, c("(1 | chr)", "(1 | schr)"),
+                   famA_nc, dA_nc, terms = terms_nc_main)
+reB_nc <- prune_re(respB_nc, c("(1 | Compared_clade)", "(1 | chr)", "(1 | schr)", "(1 | block_id)"),
+                   famB_nc, dB_nc, terms = terms_nc_main)
+
+mA_nc_main <- glmmTMB(make_f(respA_nc, terms_nc_main, reA_nc), family = famA_nc, data = dA_nc)
+mA_nc_int  <- glmmTMB(make_f(respA_nc, terms_nc_int,  reA_nc), family = famA_nc, data = dA_nc)
+mB_nc_main <- glmmTMB(make_f(respB_nc, terms_nc_main, reB_nc), family = famB_nc, data = dB_nc)
+mB_nc_int  <- glmmTMB(make_f(respB_nc, terms_nc_int,  reB_nc), family = famB_nc, data = dB_nc)
+sapply(list(A_main = mA_nc_main, A_int = mA_nc_int, B_main = mB_nc_main, B_int = mB_nc_int),
+       function(m) isTRUE(m$sdr$pdHess))          # all should be TRUE
+
+## Do the effects differ between chromosome types?
+anova(mA_nc_main, mA_nc_int)
+anova(mB_nc_main, mB_nc_int)
+
+summary(mA_nc_main)
+summary(mB_nc_main)
+coef_nc <- bind_rows(
+  broom.mixed::tidy(mA_nc_main, effects = "fixed", conf.int = TRUE) %>% mutate(model = "A: node discordance"),
+  broom.mixed::tidy(mB_nc_main, effects = "fixed", conf.int = TRUE) %>% mutate(model = "B: high-fdM bins"))
+
+## 12.6 Effect of each predictor within each chromosome type
+slope_by_type <- function(m, var) {
+  b <- fixef(m)$cond; V <- vcov(m)$cond
+  bind_rows(lapply(levels(m$frame$ctype), function(L) {
+    int <- paste0("ctype", L, ":", var)
+    if (int %in% names(b)) {
+      est <- b[[var]] + b[[int]]; se <- sqrt(V[var, var] + V[int, int] + 2 * V[var, int])
+    } else {
+      est <- b[[var]]; se <- sqrt(V[var, var])
+    }
+    data.frame(type = L, term = var, estimate = est, se = se)
+  }))
+}
+acro_ref <- function(m, label) {
+  b <- fixef(m)$cond; V <- vcov(m)$cond
+  vars <- c("rec_z_s", "te_pct_s", "indel_dens_s")
+  data.frame(type = "acrocentrics (1-14)", term = vars,
+             estimate = unname(b[vars]), se = unname(sqrt(diag(V)[vars])), model = label,
+             row.names = NULL)
+}
+vars <- c("rec_z_s", "te_pct_s", "indel_dens_s")
+slopes_nc <- bind_rows(
+  bind_rows(lapply(vars, slope_by_type, m = mA_nc_int)) %>% mutate(model = "A: node discordance"),
+  bind_rows(lapply(vars, slope_by_type, m = mB_nc_int)) %>% mutate(model = "B: high-fdM bins"),
+  acro_ref(A$fits$m3, "A: node discordance"),
+  acro_ref(B$fits$m3, "B: high-fdM bins")
+) %>%
+  mutate(z = estimate / se, p = 2 * pnorm(-abs(z)),
+         conf.low = estimate - 1.96 * se, conf.high = estimate + 1.96 * se,
+         type = factor(type, levels = c("acrocentrics (1-14)", type_levels)))
+slopes_nc
+
+p_nc <- ggplot(slopes_nc, aes(estimate, type, colour = type == "acrocentrics (1-14)")) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high)) +
+  scale_colour_manual(values = c(`TRUE` = "grey50", `FALSE` = "black"), guide = "none") +
+  facet_grid(model ~ term, scales = "free_x",
+             labeller = labeller(term = c(indel_dens_s = "SV density", rec_z_s = "Recombination",
+                                          te_pct_s = "Repeats/TEs"))) +
+  labs(x = "Effect per SD (log-odds, 95% CI)", y = NULL)
+p_nc
+ggsave(file.path(fig_dir, "GLMM_15_nonacro_effects_by_type.pdf"), p_nc, width = 10, height = 6)
+
+## 12.7 Diagnostics
+simA_nc <- simulateResiduals(mA_nc_main, n = 500); plot(simA_nc); testDispersion(simA_nc)
+simB_nc <- simulateResiduals(mB_nc_main, n = 500); plot(simB_nc); testDispersion(simB_nc)
+
+```
+                                                  

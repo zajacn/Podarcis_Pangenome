@@ -70,7 +70,7 @@ all_comb$LEN = abs(all_comb$ALTLEN - all_comb$REFLEN)
 
 # Load annotation nnotation of DELETIONs and INSERTIONS with TEs and Repeats 
 insertions = fread("../Species_Specific_Masking/transposable_elements_fasta/temp.INS.filt.txt")
-deletions = fread("../Species_Specific_Masking/transposable_elements_fasta/temp.DELS.filt.txt")
+deletions = fread("../Species_Specific_Masking/transposable_elements_fasta/temp.DEL.filt.txt")
 
 
 #Dispensable nodes
@@ -109,7 +109,7 @@ TES_pallete = list("LTR" = "#3B8ABEFF",
 
 ```{r}
 
-p0= ggplot() + geom_histogram(data = insertions, aes(x = LEN, y = ..density.., fill = repeat_class), bins = 100) + xlim(0,1500)  + geom_histogram(data = deletions, aes(x = width, y =-..density.., fill=repeats), bins = 100) + scale_fill_manual(
+p0= ggplot() + geom_histogram(data = insertions, aes(x = ALTLEN, y = ..density.., fill = repeat_class), bins = 100) + xlim(0,1500)  + geom_histogram(data = deletions, aes(x = width, y =-..density.., fill=repeats), bins = 100) + scale_fill_manual(
     values = TES_pallete,
     na.value = "black"
 ) + theme_bw()+ theme(text = element_text(size = 15)) + labs(y = "Density", x = "Length (bp)", fill = "TE/Repeats" ) + scale_x_log10() + facet_grid(~Category)
@@ -122,6 +122,32 @@ dev.off()
 
 ```
 
+## SV length categories
+
+```{r}
+
+pdf("../Figures/SVs_length_abundance.pdf", width = 5, height = 5)
+ggplot() +
+    geom_density( data = all_comb[all_comb$SVTYPE == "INS",],
+        aes(x = LEN, y = after_stat(count)),
+        bins = 100
+    ) +
+    geom_density( data = all_comb[all_comb$SVTYPE == "DEL",],
+                  aes(x = LEN, y = -after_stat(count)),
+                  bins = 100
+    ) + scale_x_log10(
+        breaks = scales::log_breaks(n = 15)) +
+    theme_bw() +
+    theme(
+        text = element_text(size = 15)
+    ) +
+    labs(
+        y = "Abundance",
+        x = "Length (bp)",
+        fill = "TE/Repeats"
+    ) 
+dev.off()
+```
 
 ## TE, Repeats and NonTE abundances vs length
 
@@ -131,7 +157,7 @@ dev.off()
 p1 = ggplot() +
     geom_histogram(
         data = insertions,
-        aes(x = LEN, y = after_stat(count), fill = repeat_class),
+        aes(x = ALTLEN, y = after_stat(count), fill = repeat_class),
         bins = 100
     ) +
     geom_histogram(
@@ -168,7 +194,7 @@ dev.off()
 p1 = ggplot() +
     geom_histogram(
         data = insertions,
-        aes(x = LEN, y = after_stat(count), fill = repeat_class),
+        aes(x = ALTLEN, y = after_stat(count), fill = repeat_class),
         bins = 100
     ) +
     geom_histogram(
@@ -206,13 +232,13 @@ dev.off()
 
 
 insertions$LEN_blocks <- ezCut(
-  insertions$LEN,
-  seq(0, 5000, 100)
+  insertions$ALTLEN,
+  seq(0, 2000, 100)
 )
 
 deletions$width_blocks <- ezCut(
   deletions$width,
-  seq(0, 5000, 100)
+  seq(0, 2000, 100)
 )
 
 
@@ -226,7 +252,7 @@ p2 <- insertions %>%
     LEN_blocks
   ) %>%
   summarise(
-    count = n_distinct(CHROM, POS, LEN),
+    count = n_distinct(CHROM, POS, ALTLEN),
     .groups = "drop"
   ) %>%
   ggplot(
@@ -354,6 +380,228 @@ final_length_plot
 dev.off()
 ```
 
+
+## TE and NonTE proportions at each length block without NAs
+
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+library(scales)
+library(cowplot)
+
+## ---------------------------------------------------------------
+## Prepare length-block columns
+## ---------------------------------------------------------------
+insertions$LEN_blocks   <- ezCut(insertions$ALTLEN, seq(0, 2000, 100))
+deletions$width_blocks  <- ezCut(deletions$width, seq(0, 2000, 100))
+
+## ---------------------------------------------------------------
+## HARMONIZE the TE/repeat column name + factor levels
+## ---------------------------------------------------------------
+deletions <- deletions %>% dplyr::rename(repeat_class = repeats)
+
+all_levels <- sort(unique(c(
+  as.character(insertions$repeat_class),
+  as.character(deletions$repeat_class)
+)))
+
+insertions$repeat_class <- factor(insertions$repeat_class, levels = all_levels)
+deletions$repeat_class  <- factor(deletions$repeat_class,  levels = all_levels)
+
+## ---------------------------------------------------------------
+## TOP-LEFT: Density plot (INS/DEL abundance)
+## ---------------------------------------------------------------
+pA <- ggplot() +
+  geom_density(
+    data = all_comb[all_comb$SVTYPE == "INS", ],
+    aes(x = LEN, y = after_stat(count), fill = "Insertions"),
+    alpha = 0.65, color = NA
+  ) +
+  geom_density(
+    data = all_comb[all_comb$SVTYPE == "DEL", ],
+    aes(x = LEN, y = -after_stat(count), fill = "Deletions"),
+    alpha = 0.65, color = NA
+  ) +
+  geom_hline(yintercept = 0, color = "grey30", linewidth = 0.3) +
+  scale_x_log10(
+    breaks = scales::breaks_log(n = 6),
+    labels = scales::label_number(big.mark = ",")
+  ) +
+  scale_fill_manual(
+    values = c("Insertions" = "#1f77b4", "Deletions" = "#d62728"),
+    name = NULL
+  ) +
+  labs(y = "Abundance", x = "Length (bp)") +
+  theme_bw(base_size = 16) +
+  theme(
+    text = element_text(size = 16, color = "black"),
+    axis.text.x = element_text(size = 13, angle = 45, hjust = 1, vjust = 1),
+    axis.text.y = element_text(size = 13),
+    axis.title.x = element_text(size = 13),
+    axis.title.y = element_text(size = 13),
+    legend.position = "top",
+    legend.text = element_text(size = 14),
+    legend.title = element_text(size = 14),
+    legend.key.size = unit(0.6, "cm"),
+    panel.grid.minor = element_blank(),
+    plot.background  = element_rect(fill = "transparent", color = NA),
+    panel.background = element_rect(fill = "transparent", color = NA),
+    plot.margin = margin(2, 4, 2, 4)
+  )
+
+## ---------------------------------------------------------------
+## BOTTOM-LEFT: Boxplot of % variants in TEs/Repeats
+## ---------------------------------------------------------------
+pB <- rbind(
+  deletions %>%
+    mutate(species = "rPodCre2.1") %>%
+    mutate(Category = if_else(Category %in% c("Repeats", "Transposable Elements"),
+                               "repeats", "no repeats")) %>%
+    group_by(Category, species) %>%
+    summarise(count = n_distinct(seqnames, start, end), .groups = "drop") %>%
+    group_by(species) %>%
+    mutate(total = sum(count), perc = count * 100 / total) %>%
+    filter(Category != "no repeats") %>%
+    mutate(cat = "deletions"),
+  insertions %>%
+    group_by(species, seqid) %>%
+    summarise(n = n_distinct(CHROM, POS), .groups = "drop") %>%
+    mutate(Category = if_else(is.na(seqid), "no repeats", "repeats")) %>%
+    group_by(species, Category) %>%
+    summarise(count = sum(n), .groups = "drop") %>%
+    group_by(species) %>%
+    mutate(total = sum(count), perc = count * 100 / total) %>%
+    filter(Category != "no repeats") %>%
+    mutate(cat = "insertions")
+) %>%
+  ggplot(aes(cat, perc)) +
+  geom_boxplot(fill = "grey85", outlier.shape = NA, width = 0.5) +
+  geom_jitter(width = 0.08, alpha = 0.5, size = 1.6) +
+  stat_summary(fun = median, geom = "point", size = 3, color = "red") +
+  ylim(0, 100) +
+  labs(y = "% variants associated\nwith TEs or Repeats", x = NULL) +
+  theme_bw(base_size = 16) +
+  theme(
+    text = element_text(size = 16, color = "black"),
+    axis.text.x = element_text(size = 13),
+    axis.text.y = element_text(size = 13),
+    axis.title.x = element_text(size = 13),
+    axis.title.y = element_text(size = 13),
+    panel.grid.minor = element_blank(),
+    plot.background  = element_rect(fill = "transparent", color = NA),
+    panel.background = element_rect(fill = "transparent", color = NA),
+    plot.margin = margin(2, 4, 2, 4)
+  )
+
+## ---------------------------------------------------------------
+## TOP-RIGHT: Insertions >=50bp (pC) — WITH legend (will extract later)
+## ---------------------------------------------------------------
+pC <- insertions %>%
+  filter(!is.na(repeat_class)) %>%
+  group_by(repeat_class, LEN_blocks) %>%
+  summarise(count = n_distinct(CHROM, POS, ALTLEN), .groups = "drop") %>%
+  ggplot(aes(x = LEN_blocks, y = count, fill = repeat_class)) +
+  geom_col(position = "fill", width = 1) +
+  scale_fill_manual(values = TES_pallete, na.value = "black", drop = FALSE) +
+  guides(fill = guide_legend(ncol = 3, byrow = TRUE)) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  labs(x = NULL, y = "Fraction", fill = "TE / repeat",
+       title = "INS \u2265 50 bp") +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.title.y = element_text(size = 13),
+    axis.text.y = element_text(size = 13),
+    #legend.title.position = "top", 
+    legend.title = element_text(size = 13, hjust = 0.5),
+    #legend.position = "bottom", 
+    legend.text = element_text(size = 12),
+    legend.key.height = unit(0.5, "cm"),
+    legend.key.width = unit(0.5, "cm"),
+    panel.spacing = unit(0.2, "lines"),
+    plot.background  = element_rect(fill = "transparent", color = NA),
+    panel.background = element_rect(fill = "transparent", color = NA),
+    legend.background = element_rect(fill = "transparent", color = NA),
+    plot.margin = margin(2, 4, 0, 4)
+  )
+
+## ---------------------------------------------------------------
+## BOTTOM-RIGHT: Deletions >=50bp (pD) — NO legend needed
+## ---------------------------------------------------------------
+pD <- deletions %>%
+  filter(!is.na(repeat_class)) %>%
+  group_by(repeat_class, Category, width_blocks) %>%
+  summarise(count = n_distinct(seqnames, start, end, width), .groups = "drop") %>%
+  ggplot(aes(x = width_blocks, y = count, fill = repeat_class)) +
+  geom_col(position = "fill", width = 1) +
+  scale_fill_manual(values = TES_pallete, na.value = "black", drop = FALSE) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  labs(x = "Length (bp)", y = "Fraction", fill = "TE / repeat",
+       title = "DEL \u2265 50 bp") +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    axis.title.x = element_text(size = 13),
+    axis.text.x = element_text(size = 13, angle = 45, hjust = 1, vjust = 1),
+    axis.ticks.x = element_line(linewidth = 0.25),
+    axis.title.y = element_text(size = 13),
+    axis.text.y = element_text(size = 13),
+    legend.position = "none",
+    panel.spacing = unit(0.2, "lines"),
+    plot.background  = element_rect(fill = "transparent", color = NA),
+    panel.background = element_rect(fill = "transparent", color = NA),
+    plot.margin = margin(0, 4, 2, 4)
+  )
+
+## ---------------------------------------------------------------
+## Extract ONE shared legend from pC, then strip pC's own legend
+## ---------------------------------------------------------------
+shared_legend <- cowplot::get_legend(pC)
+
+pC_nolegend <- pC + theme(legend.position = "none")
+
+## ---------------------------------------------------------------
+## Build right column: stacked panels + shared legend
+## ---------------------------------------------------------------
+right_stack <- pC_nolegend / pD + plot_layout(heights = c(1, 1))
+
+right_col <- right_stack | wrap_elements(shared_legend)
+right_col <- right_col + plot_layout(widths = c(1, 0.22))
+
+## ---------------------------------------------------------------
+## Build left column
+## ---------------------------------------------------------------
+left_col <- pA / pB + plot_layout(heights = c(1, 1))
+
+## ---------------------------------------------------------------
+## COMBINE EVERYTHING
+## ---------------------------------------------------------------
+final_fig <- (left_col | right_col) +
+  plot_layout(widths = c(1.1, 1.22)) +
+  plot_annotation(tag_levels = "A") &
+  theme(
+    plot.tag = element_text(size = 16, face = "bold"),
+    plot.background = element_rect(fill = "transparent", color = NA)
+  )
+
+final_fig
+
+pdf("../Figures/TEs_length_proportions.pdf", width = 14, height = 10)
+final_fig
+dev.off()
+```
+
 ## TEs and Repeats in INDELs across species - Supplementary
 
 
@@ -384,5 +632,35 @@ ggplot() +
         fill = "TE/Repeats"
     ) +
     facet_grid(species~Category, scales = "free")
+dev.off()
+```
+
+
+## Pantera pangenome length
+
+
+```{r}
+
+df = fread("../pggb_allcommunities/pantera/pantera_lib.fa.classified.benchmark2")
+df$TE = sapply(str_split(df$V1, "#"), .subset, 2)
+df$TE_broad = sapply(str_split(df$TE, "/"), .subset, 1)
+p10 = df %>% group_by(TE_broad) %>% summarise(sum(V2)) %>% ggplot(aes(TE_broad, `sum(V2)`)) + geom_col() + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + theme_bw() + scale_y_log10() + labs(x = "Transposable Element", y = "Total Pangenome Sequence Length (bp)")
+p11 = df %>% group_by(TE) %>% summarise(sum(V2)) %>% ggplot(aes(factor(TE, levels = df %>% group_by(TE) %>% summarise(tt = sum(V2)) %>% arrange(tt) %>% pull(TE)), `sum(V2)`)) + geom_col() + theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + scale_y_log10() + labs(x = "TE narrow category", y = "Total pangenome sequence length")
+
+
+p12 = p11 +
+    inset_element(
+        p10,
+        left = 0.03,
+        bottom = 0.65,
+        right = 0.45,
+        top = 0.99,
+        align_to = "panel"
+    )
+
+p12
+
+pdf("../Figures/Pantera_plot.pdf", width = 12, height = 7)
+p12
 dev.off()
 ```

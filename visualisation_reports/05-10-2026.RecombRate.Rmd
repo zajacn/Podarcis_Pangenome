@@ -1,0 +1,537 @@
+---
+title: "Recombination Rate"
+author: "Natalia Zajac"
+date: "5/10/2026"
+output:
+  html_document: 
+    highlight: pygments
+    theme: sand
+    code_folding: hide
+    toc: true
+    toc_float: true
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(
+  comment = '', fig.width = 10, fig.height = 6, warning = FALSE, error = FALSE
+)
+```
+
+
+```{r setup, include=FALSE, echo=FALSE, message=FALSE, warning=FALSE}
+library(pafr)
+library(utils)
+library(dplyr)
+library(tidyverse)
+library(reshape2)
+library(cowplot)
+library(patchwork)
+library(ezRun)
+library(ggbeeswarm)
+library(data.table)
+library(DT)
+library(ggh4x)
+library(rtracklayer)
+library(vcfR)
+library(ggpubr)
+source("functions.R")
+
+#Load inversions
+invs <- read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt") %>%
+  mutate(genome = sub("#.*", "", species_list),
+         inv_id = if_else(is.na(clusters.membership),
+                          paste(chr, "single", row_number(), sep = "_"),   # each singleton is its own inversion
+                          paste(chr, clusters.membership, sep = "_"))) %>%
+  group_by(inv_id) %>%
+  mutate(n_species = n_distinct(genome),
+         shared_between_species = if_else(n_species > 1, "Yes", "")) %>%
+  ungroup()
+
+#load beds
+bed = read.delim("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/rPodCre2.1#1.all.fasta.fai", header = F)
+bed$Start = 1
+bed = bed[,c(1,6,2)]
+colnames(bed) = c("Chr", "Start", "End")
+bed$length = bed$End - bed$Start
+bed$Chr = factor(bed$Chr, levels = paste0("rPodCre2.1#1#", c(seq(1,18,1), "Z")))
+
+sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
+smp = c(setNames(sample_data$clade,paste0(sample_data$MyName, "#1")), setNames(sample_data$clade,paste0(sample_data$MyName, "#2")))
+sample_data$clade = factor(sample_data$clade, levels = c("Balkan", "Muralis", "Siculus", "Iberian", "Sicilian-Maltese", "Western"))
+
+#load centromeres
+centrs = read.delim("/groups/mpistaff/Zajac/analyses/Centromers/manually_curated_centromeres_quartet.txt")
+centrs = unique(centrs[,c(1:4)])
+
+#Load also other bed files
+beds = list.files("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/", pattern = "fai", full.names = TRUE)
+beds = lapply(beds, function(x){ 
+  bed = read.delim(x, header = F)
+  bed$Start = 1
+  bed = bed[,c(1,6,2)]
+  colnames(bed) = c("Chr", "Start", "End")
+  bed  = bed %>% separate(Chr, into = c("Focal_genome",  "Focal_hap", "Focal_chr"), sep = "#")
+  return(bed)
+})
+beds = bind_rows(beds)
+
+#Recombination rate
+recomb = read.delim("/groups/evodiv/NataliaZ/Podarcis_RecombinationRate/all.rho.50kb.CustomDiscretisation.txt")
+recomb = recomb[recomb$sample != "rPodLio1_reads",]
+recomb = recomb %>% mutate(sample = case_when(sample == "Pra_DB26218" ~ "rPodRaf1", sample == "PmuSP_DB13473" ~ "PodMur1", sample == "Pcr_DB28394" ~ "rPodCre2.1", .default = sample))
+recomb = recomb %>% 
+  group_by(sample) %>% 
+  mutate(rho = (rho - mean(rho))/sd(rho)) %>% 
+  ungroup() 
+recomb_list = split(recomb,recomb$sample)
+recomb_list = lapply(recomb_list, function(x){ makeGRangesFromDataFrame(x, seqnames.field = "chromosome", start.field = "window_start", end.field = "window_end", keep.extra.columns = T)})
+
+#Load repats
+repeats = fread("../Species_Specific_Masking/repeats.allhaplotypes.summary.revised.tsv")
+repeats = repeats[grepl("rPodCre2.1#1", repeats$chrom),]
+repeats <- repeats %>%
+    mutate(bin_start = floor(win_start / 50000) * 50000 + 1,
+           bin_end   = bin_start + 49999) %>%
+    group_by(chrom, bin_start, bin_end) %>%
+    dplyr::summarise(
+        width = sum(win_end - win_start),
+        repeat_covered_bases = sum(covered_bases),
+        .groups = "drop"
+    ) %>%
+    dplyr::rename(start = bin_start, end = bin_end)
+repeats$start = repeats$start - 1
+repeats = repeats %>% separate(chrom, into = c("sample", "haplotype", "chromosome"), sep = "#")
+
+#Compute rho per inversion
+inversions = unique(invs[invs$shared_between_species == "Yes",c("species", "start", "end")])
+inversions = inversions %>% separate(species, into = c("sample", "hap", "chromosome"), sep = "#")
+inversions = split(inversions,inversions$sample)
+inversions = lapply(inversions, function(x){ makeGRangesFromDataFrame(x, seqnames.field = "chromosome", start.field = "start", end.field = "end", keep.extra.columns = T)})
+
+recomb_within_invs_shared = NULL
+for (i in names(inversions)){
+  hits = findOverlaps(recomb_list[[i]], inversions[[i]], type = "any")
+  query_hits   <- recomb_list[[i]][queryHits(hits)]
+  subject_hits <- inversions[[i]][subjectHits(hits)]
+  overlaps <- pintersect(query_hits, subject_hits)
+  overlap_lengths <- GenomicRanges::width(overlaps)
+  result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    rho      = query_hits$rho,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    subject_hap      = subject_hits$hap,
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    overlap_length  = overlap_lengths
+  ) %>% unique()
+  recomb_within_invs_shared[[i]] = result
+}
+recomb_within_invs_shared = bind_rows(recomb_within_invs_shared, .id = "sample") %>% mutate(cat = "within inversions shared")
+
+inversions = unique(invs[invs$shared_between_species == "",c("species", "start", "end")])
+inversions = inversions %>% separate(species, into = c("sample", "hap", "chromosome"), sep = "#")
+inversions = split(inversions,inversions$sample)
+inversions = lapply(inversions, function(x){ makeGRangesFromDataFrame(x, seqnames.field = "chromosome", start.field = "start", end.field = "end", keep.extra.columns = T)})
+
+recomb_within_invs_unique = NULL
+for (i in names(inversions)){
+  hits = findOverlaps(recomb_list[[i]], inversions[[i]], type = "any")
+  query_hits   <- recomb_list[[i]][queryHits(hits)]
+  subject_hits <- inversions[[i]][subjectHits(hits)]
+  overlaps <- pintersect(query_hits, subject_hits)
+  overlap_lengths <- GenomicRanges::width(overlaps)
+  result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    rho      = query_hits$rho,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    subject_hap      = subject_hits$hap,
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    overlap_length  = overlap_lengths
+  ) %>% unique()
+  recomb_within_invs_unique[[i]] = result
+}
+
+recomb_within_invs_unique = bind_rows(recomb_within_invs_unique, .id = "sample") %>% mutate(cat = "within inversions unique")
+
+#Compute rho surrounding inversions
+sur_invs = invs[invs$shared_between_species == "Yes",]
+sur_invs$length = sur_invs$end - sur_invs$start
+sur_invs$start_init = sur_invs$start - 3000000
+sur_invs$end_init = sur_invs$end + 3000000
+befores = sur_invs[,c("chr", "species", "start_init", "start")] %>% filter(start_init > 0)
+colnames(befores) = c("chr","species", "start", "end")
+afters = sur_invs[,c("chr", "species", "end_init", "end")] %>% left_join(beds[beds$Focal_genome == "rPodCre2.1",] %>% mutate(chr = paste0(Focal_genome, "#", Focal_hap, "#", Focal_chr))) %>% mutate(diff = End - end_init) %>% mutate(end_init = if_else(diff < 0, End, end_init)) %>% dplyr::select(1,2,4,3)
+colnames(afters) = c("chr","species", "start", "end")
+sur_invs = rbind(befores,afters) %>% unique()
+
+sur_invs = sur_invs %>% separate(species, into = c("sample", "hap", "chromosome"), sep = "#")
+sur_invs = split(sur_invs,sur_invs$sample)
+sur_invs = lapply(sur_invs, function(x){ makeGRangesFromDataFrame(x, seqnames.field = "chromosome", start.field = "start", end.field = "end", keep.extra.columns = T)})
+
+recomb_sur_invs_shared = NULL
+for (i in names(sur_invs)){
+  hits = findOverlaps(recomb_list[[i]], sur_invs[[i]], type = "any")
+  query_hits   <- recomb_list[[i]][queryHits(hits)]
+  subject_hits <- sur_invs[[i]][subjectHits(hits)]
+  overlaps <- pintersect(query_hits, subject_hits)
+  overlap_lengths <- GenomicRanges::width(overlaps)
+  result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    rho      = query_hits$rho,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    subject_hap      = subject_hits$hap,
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    overlap_length  = overlap_lengths
+  ) %>% unique()
+  recomb_sur_invs_shared[[i]] = result
+}
+recomb_sur_invs_shared = bind_rows(recomb_sur_invs_shared, .id = "sample") %>% mutate(cat = "surrounding shared inversions")
+
+sur_invs = invs[invs$shared_between_species == "",]
+sur_invs$length = sur_invs$end - sur_invs$start
+sur_invs$start_init = sur_invs$start - 3000000
+sur_invs$end_init = sur_invs$end + 3000000
+befores = sur_invs[,c("chr", "species", "start_init", "start")] %>% filter(start_init > 0)
+colnames(befores) = c("chr","species", "start", "end")
+afters = sur_invs[,c("chr", "species", "end_init", "end")] %>% left_join(beds[beds$Focal_genome == "rPodCre2.1",] %>% mutate(chr = paste0(Focal_genome, "#", Focal_hap, "#", Focal_chr))) %>% mutate(diff = End - end_init) %>% mutate(end_init = if_else(diff < 0, End, end_init)) %>% dplyr::select(1,2,4,3)
+colnames(afters) = c("chr","species", "start", "end")
+sur_invs = rbind(befores,afters) %>% unique()
+
+sur_invs = sur_invs %>% separate(species, into = c("sample", "hap", "chromosome"), sep = "#")
+sur_invs = split(sur_invs,sur_invs$sample)
+sur_invs = lapply(sur_invs, function(x){ makeGRangesFromDataFrame(x, seqnames.field = "chromosome", start.field = "start", end.field = "end", keep.extra.columns = T)})
+
+recomb_sur_invs_unique = NULL
+for (i in names(sur_invs)){
+  hits = findOverlaps(recomb_list[[i]], sur_invs[[i]], type = "any")
+  query_hits   <- recomb_list[[i]][queryHits(hits)]
+  subject_hits <- sur_invs[[i]][subjectHits(hits)]
+  overlaps <- pintersect(query_hits, subject_hits)
+  overlap_lengths <- GenomicRanges::width(overlaps)
+  result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    rho      = query_hits$rho,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    subject_hap      = subject_hits$hap,
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    overlap_length  = overlap_lengths
+  ) %>% unique()
+  recomb_sur_invs_unique[[i]] = result
+}
+recomb_sur_invs_unique = bind_rows(recomb_sur_invs_unique, .id = "sample") %>% mutate(cat = "surrounding unique inversions")
+
+combined = rbind(recomb_within_invs_unique, recomb_within_invs_shared, recomb_sur_invs_shared, recomb_sur_invs_unique) 
+combined = merge(combined, sample_data[,c(3,16,17)], by.x = "sample", by.y = "MyName")
+
+#Compute rho per centromere
+centromers = centrs[centrs$Species == "rPodCre2.1#1",] %>% filter(centromere_start != 0)
+centromers = makeGRangesFromDataFrame(centromers, seqnames.field = "Chr", start.field = "centromere_start", end.field = "centromere_end", keep.extra.columns = T)
+
+recomb_within_centrs = NULL
+for (i in names(recomb_list)){
+  hits = findOverlaps(recomb_list[[i]], centromers, type = "any")
+  query_hits   <- recomb_list[[i]][queryHits(hits)]
+  subject_hits <- centromers[subjectHits(hits)]
+  overlaps <- pintersect(query_hits, subject_hits)
+  overlap_lengths <- width(overlaps)
+  result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    rho      = query_hits$rho,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    overlap_length  = overlap_lengths
+  ) %>% unique()
+  recomb_within_centrs[[i]] = result
+}
+
+recomb_within_centrs = bind_rows(recomb_within_centrs, .id = "sample") %>% mutate(cat = "within centromeres")
+recomb_within_centrs = recomb_within_centrs %>% group_by(sample, subject_seqname, subject_start, subject_end, cat) %>% summarise(rho = mean(rho))
+colnames(recomb_within_centrs) = c("sample","chromosome","window_start","window_end","cat", "rho")
+
+#Compute rho surrounding centromeres
+sur_centrs = centrs[centrs$Species == "rPodCre2.1#1",]
+sur_centrs$start_init = sur_centrs$centromere_start - 5000000
+sur_centrs$end_init = sur_centrs$centromere_end + 5000000
+befores = sur_centrs[,c("Species", "Chr", "start_init", "centromere_start")] %>% filter(start_init > 0) %>% group_by(Species, Chr) %>% dplyr::summarise(start_init = mean(start_init), centromere_start = mean(centromere_start))
+colnames(befores) = c("species","chr", "start", "end")
+afters = sur_centrs[,c("Species", "Chr", "end_init", "centromere_end")] %>% left_join(beds[beds$Focal_genome == "rPodCre2.1",] %>% mutate(Chr = Focal_chr)) %>% mutate(diff = End - end_init) %>% mutate(end_init = if_else(diff < 0, End, end_init)) %>% filter(!is.na(end_init)) %>% group_by(Species, Chr) %>% dplyr::summarise(end_init = mean(end_init), centromere_end = mean(centromere_end)) %>% dplyr::select(1,2,4,3)
+colnames(afters) = c("species","chr", "start", "end")
+sur_centrs = rbind(befores,afters) %>% unique()
+sur_centrs = split(sur_centrs,sur_centrs$species)
+sur_centrs = sur_centrs[names(sur_centrs)[c(-3,-7)]] # elimiate lilfordi and cretensis for now
+sur_centrs = makeGRangesFromDataFrame(sur_centrs, seqnames.field = "chr", start.field = "start", end.field = "end", keep.extra.columns = T)
+
+recomb_sur_centrs = NULL
+for (i in names(recomb_list)){
+  hits = findOverlaps(recomb_list[[i]], sur_centrs, type = "any")
+  query_hits   <- recomb_list[[i]][queryHits(hits)]
+  subject_hits <- sur_centrs[subjectHits(hits)]
+  overlaps <- pintersect(query_hits, subject_hits)
+  overlap_lengths <- GenomicRanges::width(overlaps)
+  result <- data.frame(
+    query_seqname   = as.character(seqnames(query_hits)),
+    query_start     = start(query_hits),
+    query_end       = end(query_hits),
+    rho      = query_hits$rho,
+    subject_seqname = as.character(seqnames(subject_hits)),
+    subject_start   = start(subject_hits),
+    subject_end     = end(subject_hits),
+    overlap_start   = start(overlaps),
+    overlap_end     = end(overlaps),
+    overlap_length  = overlap_lengths
+  ) %>% unique()
+  recomb_sur_centrs[[i]] = result
+}
+recomb_sur_centrs = bind_rows(recomb_sur_centrs, .id = "sample") %>% mutate(cat = "surrounding centromeres")
+recomb_sur_centrs = recomb_sur_centrs %>% group_by(sample, subject_seqname, subject_start, subject_end, cat) %>% summarise(rho = mean(rho))
+colnames(recomb_sur_centrs) = c("sample","chromosome","window_start","window_end","cat", "rho")
+
+combined2 = rbind(recomb %>% mutate(cat = "genome_wide"), recomb_within_centrs, recomb_sur_centrs) 
+combined2 = merge(combined2, sample_data[,c(3,16,17)], by.x = "sample", by.y = "MyName")
+
+#Load SVs
+all_comb = NULL
+for (i in list.files("../SV_intersects/largeSVs/", pattern = "merged.DEFAULT")[!grepl("annot", list.files("../SV_intersects/largeSVs/", pattern = "merged.DEFAULT"))]){
+    comb = read.vcfR(paste0("../SV_intersects/largeSVs/", i))
+    comb = cbind(data.frame(comb@fix), data.frame(comb@gt))
+    comb = comb %>% dplyr::mutate(across(10:23, ~ str_remove(., ":.*"))) %>% 
+        mutate(REFLEN = nchar(REF), ALTLEN = nchar(ALT)) %>% 
+        mutate(SVTYPE = sub(".*SVTYPE=([^;]+).*", "\\1", INFO),
+               TYPE=sub(".*;TYPE=([^;]+).*", "\\1", INFO),
+               AVG_LEN = sub(".*AVG_LEN=([^;]+).*", "\\1", INFO), 
+               AVG_START = sub(".*AVG_START=([^;]+).*", "\\1", INFO), 
+               AVG_END = sub(".*AVG_END=([^;]+).*", "\\1", INFO)) %>% 
+        mutate(SVTYPE = case_when(SVTYPE == "INS" ~ "INS", 
+               SVTYPE == "DEL" ~ "DEL", 
+               (!SVTYPE %in% c("INS", "DEL")) &  !is.na(TYPE) ~ TYPE, 
+               (!SVTYPE %in% c("INS", "DEL")) &  is.na(TYPE) ~ "NA"))
+    comb = comb[,c(1,2,3,10:27)]
+    comb = comb %>% dplyr::mutate(across(colnames(comb)[4:17], ~ case_when(. == "0|0" ~ 0, . == "0" ~ 0, . == "1|1" ~ 1, . == "1" ~ 1,  . == "0|1" ~ 1, . == "1|0" ~ 1, . == ".|1" ~ 1, . == "0|."~ 0, . == ".|0" ~ 0, . == "1|." ~ 1 )))
+    all_comb[[i]] = comb
+}
+all_comb = bind_rows(all_comb)
+all_comb$nb_species = rowSums(all_comb[,c(4:17)] > 0)
+for_karyotype = all_comb[all_comb$nb_species >=1,]
+kary = NULL
+for (i in unique(for_karyotype$CHROM)){
+  tmp = for_karyotype[for_karyotype$CHROM ==i,]
+  bed1 = bed[bed$Chr ==i,]$End
+  tmp$blocks = ezCut(x = as.numeric(tmp$POS), breaks = seq(1,as.numeric(bed1), 50000))
+  kary = rbind(kary,tmp)
+}
+kary$POS = as.numeric(kary$POS)
+kary = kary %>%
+    group_by(CHROM) %>%
+    mutate(
+        max_pos = max(POS, na.rm = TRUE),
+        blocks = if_else(
+            str_detect(blocks, "^>\\s*\\d+"),
+            str_replace(blocks, "^>\\s*(\\d+)", "(\\1 - ") %>%
+                paste0(max_pos, "]"),
+            blocks
+        )
+    ) %>%
+    select(-max_pos)
+kary = kary[,c(1,2,23)] %>% group_by(blocks, CHROM) %>% summarise(n_distinct(POS)) %>% mutate(Start =as.numeric(sapply(str_split(str_remove(as.character(blocks), "\\("), " - "), .subset, 1)), End = as.numeric(sapply(str_split(str_remove(as.character(blocks), "\\]"), " - "), .subset, 2))) %>% ungroup() %>% dplyr::select(c(2,4,5,3))
+colnames(kary) = c("Chr", "Start", "End", "Value")
+kary = kary %>% arrange(Chr, Start)
+kary$chromosome = str_remove(kary$Chr, "rPodCre2.1#1#")
+kary$Start = kary$Start - 1
+kary$End = kary$End - 1
+kary = merge(kary, recomb, by.x = c("chromosome", "Start", "End"), by.y = c("chromosome" ,"window_start", "window_end"))
+
+colour_scheme = setNames(c("cyan4","green","magenta2","brown","cyan4","brown","magenta2","brown","green","blue","yellow","blue","magenta2","brown","blue"),unique(recomb$sample))
+```
+
+# Exploratory analysis {.tabset}
+
+## 1. Variation between species
+
+```{r}
+
+combined[combined$cat == "genome_wide",] %>% ggplot(aes(sample,rho)) + facet_grid(~clade, space = "free", scales = "free") + geom_boxplot() + ggtitle("Genome-wide")
+
+```
+
+## 2. Correlation with chromosome length
+
+```{r, fig.width=15, fig.height=15}
+
+merge(recomb, beds %>% group_by(Focal_genome, Focal_chr) %>% dplyr::summarise(End = mean(End)), by.x = c("sample","chromosome"), by.y = c("Focal_genome","Focal_chr")) %>% group_by(sample, chromosome) %>% dplyr::summarise(rho = mean(rho), End = unique(End)) %>% ggplot(aes(rho, End)) + geom_point() + facet_wrap(~sample, scales = "free", ncol = 5) + stat_cor(label.y.npc = "bottom")
+
+```
+
+## 3. Genome wide vs centromeres
+
+```{r}
+
+combined2[combined2$cat %in% c("within centromeres", "surrounding centromeres"),] %>% ggplot(aes(sample,rho, fill = cat)) + facet_wrap(~clade, scales = "free") + geom_boxplot()
+
+```
+
+## 3.2. Genome wide vs centromeres
+
+```{r}
+
+combined2[combined2$cat %in% c("within centromeres", "surrounding centromeres"),] %>% ggplot(aes(sample,rho, fill = cat)) + facet_wrap(~clade, scales = "free") + geom_boxplot()
+
+```
+
+## 4. Within inversions
+
+```{r, fig.height=15, fig.width=15}
+
+ggplot(combined[combined$cat != "genome_wide",], aes(factor(cat, levels = c("genome_wide", "surrounding shared inversions","within inversions shared", "surrounding unique inversions" , "within inversions unique")), rho)) + geom_boxplot(outliers = F) + facet_wrap(~sample, scales = "free") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+```
+
+## 4.2. Within inversions
+
+```{r, fig.height=15, fig.width=15}
+
+combined$cat = factor(combined$cat, levels = c("genome_wide", "surrounding shared inversions","within inversions shared", "surrounding unique inversions" , "within inversions unique"))
+
+cats <- levels(combined$cat)[-1]  
+my_comparisons <- combn(cats, 2, simplify = FALSE)[c(1, 5, 6)]
+my_comparisons
+
+p <- combined %>%
+  filter(cat != "genome_wide") %>%
+  group_by(sample, cat) %>%
+  summarise(rho = mean(rho), .groups = "drop") %>%
+  ggplot(aes(cat, rho, colour = sample)) +
+  geom_boxplot(aes(group = cat), colour = "black", outlier.shape = NA) +
+  geom_point() +
+  geom_line(aes(group = sample)) +
+  stat_compare_means(comparisons = my_comparisons,
+                     method = "wilcox.test", method.args = list(paired = TRUE),label = "p.signif", hide.ns = TRUE) +
+  scale_colour_manual(values = colour_scheme) +
+  theme_bw() +
+  theme(legend.position = "none")
+
+p
+
+pdf("../Figures/RecombRate_withinInversions.pdf", width = 5, height = 5)
+p
+dev.off()
+```
+
+
+
+## 5. Correlation with SVs
+
+```{r, fig.width=15, fig.height=12}
+
+kary %>% ggplot(aes(Value, rho)) + geom_point(alpha = 1/20) + facet_wrap(~sample, ncol = 5,scales = "free") + stat_cor(label.y.npc = "top")
+
+```
+
+## 6. Correlation with Repeats
+
+```{r, fig.width=15, fig.height=12}
+
+merge(recomb, repeats, by.x = c("chromosome", "window_start", "window_end"), by.y = c("chromosome", "start", "end")) %>% ggplot(aes(repeat_covered_bases, rho, colour = sample.x)) + geom_point( alpha = 0.2)
+
+
+```
+
+
+## 7. Correlation with phylogenetically discordant signal
+
+
+```{r, fig.width=12, fig.height=15}
+
+xx %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+
+```
+
+
+## 8. Distribution of phylognetic signal along chromosomes
+
+
+```{r, fig.width=12, fig.height=10}
+
+for (i in unique(recomb$sample)){
+  vv = max(recomb[recomb$sample == i,]$rho)
+  print(recomb[recomb$sample == i,] %>% 
+    ggplot(aes(window_start, rho)) + 
+    geom_line() + 
+    geom_segment(data = invs[grepl(i, invs$species_list),] %>% 
+                   mutate(chromosome = str_remove(chr, "rPodCre2.1#1#")),
+                 aes(x = start_species_syri, xend = end_species_syri, y = vv, yend = vv),
+                 color = "red",
+                 linewidth = 3) + 
+    facet_grid(chromosome~.)+ ggtitle(i)) 
+}
+
+```
+
+## 9. Correlation with introgressed regions
+
+
+```{r, fig.width=12, fig.height=15}
+
+#This needs to be edited for values that are exactly confirmed with fstatistics
+
+pA = xx[xx$Focal_genome == "rPodTil1" & xx$Compared_clade %in% c("Western", "Iberian"),] %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + ggtitle("Podarcis tiliguerta")
+
+
+pB =  xx[xx$Focal_genome == "rPodFil1" & xx$Compared_clade %in% c("Balkan", "Western", "Sicilian-Maltese"),] %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + ggtitle("Podarcis filfolensis")
+
+pC =  xx[xx$Focal_genome == "rPodRaf1" & xx$Compared_clade %in% c("Muralis", "Siculus", "Sicilian-Maltese"),] %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + ggtitle("Podarcis raffonei")
+
+pA + pB + pC
+
+```
+
+
+## 10. Correlation between recombrate estimated from reads and assemblies
+
+
+```{r, fig.width=12, fig.height=15}
+
+recomb = read.delim("/groups/evodiv/NataliaZ/Podarcis_RecombinationRate/all.rho.50kb.CustomDiscretisation.txt")
+recomb = recomb[grepl("rPodLio1", recomb$sample),]
+recomb = recomb %>% 
+  group_by(sample) %>% 
+  mutate(rho = (rho - mean(rho))/sd(rho)) %>% 
+  ungroup() 
+recomb_list = split(recomb,recomb$sample)
+recomb_list = lapply(recomb_list, function(x){ makeGRangesFromDataFrame(x, seqnames.field = "chromosome", start.field = "window_start", end.field = "window_end", keep.extra.columns = T)})
+
+p1 = recomb %>%
+    filter(sample %in% c("rPodLio1", "rPodLio1_reads")) %>%
+    dplyr::select(chromosome, window_start, window_end, sample, rho) %>%
+    pivot_wider(names_from = sample, values_from = rho) %>%
+    ggplot(aes(rPodLio1, rPodLio1_reads)) +
+    geom_point(alpha = 0.2, size = 0.5) +
+    geom_abline(linetype = "dashed", colour = "red") +
+    stat_cor(method = "spearman") +
+    theme_bw()
+
+
+```

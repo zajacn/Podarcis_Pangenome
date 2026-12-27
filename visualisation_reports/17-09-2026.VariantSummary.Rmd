@@ -103,6 +103,10 @@ lenSVsp =
   mutate(species = sapply(str_split(variable,"_"), .subset, 3)) %>% 
   ungroup() %>% 
   dplyr::select(4,2,3)
+lenSVchr=all_comb[,c(1,2,20,25)] %>% group_by(CHROM,SVTYPE) %>% 
+    dplyr::summarise(total_length = sum(LEN)) %>% 
+    filter(SVTYPE != "mnp") %>% 
+    ungroup() 
 
 # MNPs
 countMNPsp = 
@@ -110,14 +114,18 @@ countMNPsp =
 countMNPsp$SVTYPE = "MNP"
 countMNPchr = 
   read.delim("../pggb_allcommunities/general_stats/MNPs.perchr.txt", header = F)
-countMNPchr$V1 = paste0("rPodCre2.1#1#", chr_map[match(str_remove(str_remove(countMNPchr$V1, ".s5000/"), "community"), chr_map$community),]$chromosome)
+countMNPchr$V1 = paste0("rPodCre2.1#1#", chr_map[match(str_remove(str_remove(countMNPchr$V1, ".s5000"), "community"), chr_map$community),]$chromosome)
 colnames(countMNPchr) = c("CHROM", "count")
+countMNPchr$SVTYPE = "MNP"
 densityMNPchr =  
   merge(countMNPchr, bed, by.x = "CHROM", by.y = "Chr") %>% 
   mutate(density = count*100000/End, SVTYPE = "MNP") 
 lenMNPsp = 
   read.delim("../pggb_allcommunities/general_stats/total_length.persp.MNPs.txt")
 lenMNPsp$SVTYPE = "MNP"
+lenMNPchr=read.delim("../pggb_allcommunities/general_stats/MNPs.lengthperchr.txt", header = T)
+colnames(lenMNPchr) = c("CHROM","total_length")
+lenMNPchr$SVTYPE = "MNP"
 
 # SNPs - temp
 snpfiles = 
@@ -134,13 +142,16 @@ countSNPsp =
   group_by(species) %>% 
   dplyr::summarise(count = sum(count))
 countSNPsp$SVTYPE = "SNP"
+countSNPchr$SVTYPE = "SNP"
 densitySNPchr =
   merge(countSNPchr, bed, by.x = "CHROM", by.y = "Chr") %>% 
   mutate(density = count*100000/End, SVTYPE = "SNP") 
 lenSNPsp = countSNPsp %>% 
   dplyr::rename("total_length" = "count")
+lenSNPchr = countSNPchr %>% 
+  dplyr::rename("total_length" = "count")
 
-
+  
 # Inversions
 invs = read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt")
 
@@ -160,6 +171,9 @@ invs[paste0(invs$max_start, "-", invs$min_end) %in% paste0(shared[shared$N ==1,]
 lensingletons = invs[invs$shared_between_species == "" & invs$shared_between_haps == "",] %>% group_by(species_list) %>% dplyr::summarise(sum(end -start)) %>% separate(species_list, into = c("species", "hap"), sep = "#") %>% group_by(species) %>% dplyr::summarise(total_length = sum(`sum(end - start)`))
 lengthsharedsp = invs[invs$shared_between_species == "Yes",] %>% separate(species_list, into = c("species", "hap"), sep = "#") %>% dplyr::select("species", "hap", "mean_length", "chr", "max_start", "min_end") %>% pivot_wider(names_from = hap, values_from = mean_length) %>% mutate(length = if_else(!is.na(`1`), `1`, `2`)) %>% group_by(species) %>% dplyr::summarise(total_length =sum(length))
 lengthsharedhaps = invs[invs$shared_between_haps == "Yes",] %>% separate(species_list, into = c("species", "hap"), sep = "#") %>% dplyr::select("species", "hap", "mean_length", "chr", "max_start", "min_end") %>% pivot_wider(names_from = hap, values_from = mean_length) %>% mutate(length = if_else(!is.na(`1`), `1`, `2`)) %>% group_by(species) %>% dplyr::summarise(total_length =sum(length))
+lensingletonschr =invs[invs$shared_between_species == "" & invs$shared_between_haps == "",] %>% mutate(total_length = end - start) %>% group_by(chr) %>% summarise(total_length = sum(total_length)) 
+lengthsharedchr=invs[invs$shared_between_species == "Yes",] %>% dplyr::select("chr", "max_start", "min_end") %>% unique() %>% mutate(total_length = min_end - max_start) 
+lengthsharedhapschr = invs[invs$shared_between_haps == "Yes",]  %>% dplyr::select("chr", "max_start", "min_end") %>% unique() %>% mutate(total_length = min_end - max_start)  
 
 lenINVsp = rbind(lensingletons, lengthsharedsp, lengthsharedhaps)  %>% group_by(species) %>% dplyr::summarise(total_length = sum(total_length))
 lenINVsp$SVTYPE = "INV"
@@ -175,6 +189,11 @@ countINVchr = invs %>% group_by(chr) %>% dplyr::summarise(count = n_distinct(sta
 densityINVchr =
   merge(countINVchr, bed, by.x = "CHROM", by.y = "Chr") %>% 
   mutate(density = count*100000/End, SVTYPE = "INV") 
+countINVchr$SVTYPE = "INV"
+
+lengthINVchr=rbind(lensingletonschr, lengthsharedchr[,c(1,4)], lengthsharedhapschr[,c(1,4)])  %>% group_by(chr) %>% dplyr::summarise(total_length = sum(total_length))
+lengthINVchr$SVTYPE = "INV"
+colnames(lengthINVchr) = c("CHROM", "total_length", "SVTYPE")
 
 #Repeats
 repeats = read.delim("../Species_Specific_Masking/repeats.allhaplotypes.summary.tsv")
@@ -200,17 +219,53 @@ varstatssp$Organism.Name = factor(varstatssp$Organism.Name, levels = c("Podarcis
 
 density = rbind(densitySNPchr, densityMNPchr, densitySVchr, densityINVchr)
 
+varcountchr = rbind(countSNPchr, countMNPchr, countSVchr, countINVchr)
+varcountlen = rbind(lenSNPchr, lenMNPchr, lenSVchr, lengthINVchr)
+varstatschr = merge(varcountchr, varcountlen, by = c("CHROM", "SVTYPE"))
+varstatschr$CHROM = factor(varstatschr$CHROM, levels = c(paste0("rPodCre2.1#1#", seq(1,18,1)), "rPodCre2.1#1#Z")) 
+
+
+#Disp and private nodes
+
+disprivppg = NULL
+for (i in seq(0,18,1)){
+  nodelen = paste0("../pggb_allcommunities/community",i,".s5000/community", i, ".sorted.nodes.fasta.len")
+  dispnodes = paste0("../pggb_allcommunities/community", i, ".s5000/community",i, ".sorted.allSpecies.nodes.dispensable")
+  privnodes = paste0("../pggb_allcommunities/community", i, ".s5000/community",i, ".sorted.allSpecies.nodes.private")
+
+  df = fread(nodelen, header = F)
+  df2 = fread(dispnodes, header = F)
+  df3 = fread(privnodes, header = F)
+  
+  df = df[df$V1 %in% c(df2$V1, df3$V1),] %>% mutate(cat = if_else(V1 %in% df2$V1,"dispensable", "private"))
+  df = df %>% mutate(blocks = case_when(V2 == 1 ~ "1", V2 > 1 & V2 < 50 ~ "< 50", V2 >= 50 ~ ">=50"))
+  df = df %>% group_by(cat,blocks) %>% summarise(count = n_distinct(V1), len = sum(V2))
+  disprivppg = rbind(disprivppg, df)
+}
 ```
 
-## Number and total length of all variants
+## Number and total length of all variants 
 
 ```{r, echo=FALSE, warning=FALSE, message=FALSE}
 
-p1 = ggplot(varstatssp %>% reshape2::melt(id.vars = colnames(varstatssp)[c(-3,-4)]), aes(value,Organism.Name, fill = SVTYPE)) + geom_col() + labs(y = "", x = "Variants (M)", fill = "") + theme_bw() + theme(legend.position = "top", axis.text.y = element_text(face = "italic", size = 15), text = element_text(size = 15)) + scale_fill_manual(values = c("darkblue", "gold","steelblue1", "red3", "darkgreen")) + facet_grid(clade~variable, space = "free", scales = "free")
+p1 = ggplot(varstatschr %>% group_by(SVTYPE) %>% summarise(count = sum(count), total_length = sum(total_length)) %>% reshape2::melt(id.vars = "SVTYPE"), aes(value,variable, fill = SVTYPE)) + geom_col(position = "stack") + facet_wrap(~variable, scales = "free", ncol = 1) + labs(y = "", x = "Variants (M)", fill = "") + theme_bw() + theme(legend.position = "top", axis.text.y = element_text(face = "italic", size = 15), text = element_text(size = 15)) + scale_fill_manual(values = c("darkblue", "gold","steelblue1", "red3", "darkgreen")) 
 
 p1
 
-pdf("../Figures/count_len_variants.pdf", width = 7, height = 9)
+pdf("../Figures/count_len_variants_summary.pdf", width = 9, height = 3)
+p1
+dev.off()
+```
+
+## Number and total length of all variants per sp
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+p1 = ggplot(varstatssp %>% reshape2::melt(id.vars = colnames(varstatssp)[c(-3,-4)]) %>% unique(), aes(value,Organism.Name, fill = SVTYPE)) + geom_col() + labs(y = "", x = "Variants (M)", fill = "") + theme_bw() + theme(legend.position = "top", axis.text.y = element_text(face = "italic", size = 15), text = element_text(size = 15)) + scale_fill_manual(values = c("darkblue", "gold","steelblue1", "red3", "darkgreen")) + facet_grid(clade~variable, space = "free_y", scales = "free")
+
+p1
+
+pdf("../Figures/count_len_variants.pdf", width = 9, height = 7)
 p1
 dev.off()
 ```
@@ -231,4 +286,514 @@ pdf("../Figures/density_variants.pdf", width = 15, height = 6)
 p2
 dev.off()
 
+```
+
+
+## Parsimony {.tabset}
+
+### SVs
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+SVS = NULL
+for (xn in c("INS", "DEL")){
+  comb = all_comb %>% filter(SVTYPE == xn)
+  comb$uniqueID = seq_along(comb$ID)
+  tree = ape::read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
+  comb = comb %>% rownames_to_column() %>% dplyr::select(c(27,5:18)) %>% column_to_rownames("uniqueID")
+  colnames(comb) = sapply(str_split(colnames(comb), "_"), .subset, 3)
+  comb$rPodCre2.1 <- 0
+  comb <- comb[, tree$tip.label, drop=FALSE]
+  dat <- phyDat(comb, type="USER", levels=c("0","1"), compress = FALSE )
+  pm <- parsimony(tree, dat, site = "each")
+  
+  results <- data.frame(
+      id = rownames(comb),
+      parsimony = pm
+  )
+  comb$nb_species = rowSums(comb)
+  results_sum = merge(results, comb[,c(16), drop = FALSE] %>% rownames_to_column("id"), by = "id") %>% group_by(nb_species, parsimony) %>% summarise(n_distinct(id))
+  print(paste0("Parsimonious:" ,sum(results_sum[results_sum$parsimony == 1 & results_sum$nb_species > 1 & results_sum$nb_species < 14,]$`n_distinct(id)`)))
+
+  print(paste0("Non-parsimonious:" ,sum(results_sum[results_sum$parsimony > 1 & results_sum$nb_species > 1 & results_sum$nb_species < 14,]$`n_distinct(id)`)))
+
+  perfect_sites <- which(pm == 1)
+  dat_perfect <- phyDat(comb[perfect_sites,c(1:15)], type="USER", levels=c("0","1"), compress=FALSE)
+  anc.pars <- anc_pars(tree, dat_perfect)
+  tree = makeNodeLabel(tree)
+  state_mat <- do.call(rbind, anc.pars$state)
+  tip_mat <- do.call(rbind, as.list(anc.pars$data))
+  all_mat <- rbind(tip_mat, state_mat)
+  rownames(all_mat) = c(tree$tip.label, tree$node.label)
+  
+  branch_counts <- numeric(nrow(tree$edge))
+  for (j in 1:nrow(tree$edge)) {
+    parent <- tree$edge[j,1]
+    child  <- tree$edge[j,2]
+    gain_counts  <- numeric(nrow(tree$edge))
+    loss_counts  <- numeric(nrow(tree$edge))
+    
+    for (j in 1:nrow(tree$edge)) {
+      parent <- tree$edge[j,1]
+      child  <- tree$edge[j,2]
+    
+      gain_counts[j] <- sum(all_mat[parent, ] == 1 & all_mat[child, ] == 2)
+      loss_counts[j] <- sum(all_mat[parent, ] == 2 & all_mat[child, ] == 1)
+    }
+  }
+  tree$gains <- gain_counts
+  tree$losses <- loss_counts
+  p <- ggtree(tree) 
+  p$data <- p$data %>%
+    mutate(gains = 0, losses = 0)
+  for (i in 1:nrow(tree$edge)) {
+    child <- tree$edge[i,2]
+    p$data$gains[p$data$node == child] <- gain_counts[i]
+    p$data$losses[p$data$node == child] <- loss_counts[i]
+  }
+  SVS[[xn]] = p
+}
+colnames(SVS$DEL$data) = c(colnames(SVS$DEL$data)[c(-10,-11)], "DEL_gains", "DEL_losses")
+colnames(SVS$INS$data) = c(colnames(SVS$INS$data)[c(-10,-11)], "INS_gains", "INS_losses")
+SVS$DEL$data = merge(SVS$INS$data, SVS$DEL$data, by = colnames(p$data)[c(-10,-11)])
+SVS$DEL$data = merge(SVS$DEL$data, sample_data[,c(3,17)], by.x = "label", by.y = "MyName", all.x = TRUE)
+SVS$DEL$data = SVS$DEL$data %>% mutate(label = if_else(grepl("Node", label), label, Organism.Name))
+
+plot_data <- SVS$DEL %>%
+    select(x, y, INS_gains, INS_losses, DEL_gains, DEL_losses) %>%
+    tidyr::pivot_longer(
+        cols = c(INS_gains, INS_losses, DEL_gains, DEL_losses),
+        names_to = "type",
+        values_to = "value"
+    )
+plot_data = plot_data %>% tidyr::separate( type, into = c("sv", "direction"),sep = "_")
+plot_data = plot_data[plot_data$value != 0,]
+dx <- diff(range(plot_data$x)) * 0.02
+
+offsets <- tibble::tribble(
+  ~sv,  ~direction, ~offset,
+  "INS", "losses",  -2 * dx,
+  "INS", "gains",   -1 * dx,
+  "DEL", "gains",    1 * dx,
+  "DEL", "losses",   2 * dx
+)
+
+plot_data <- plot_data %>%
+  left_join(offsets, by = c("sv", "direction"))
+plot_data$value = round(plot_data$value/10000,1)
+label_data <- plot_data %>%
+  group_by(x, y, sv) %>%
+  summarise(
+    label = paste0(
+      "+", round(sum(value[direction == "gains"]), 2),
+      " / −", round(sum(value[direction == "losses"]), 2)
+    ),
+    .groups = "drop"
+  )
+# Plot
+SVS$DEL +
+    geom_tiplab(offset = 0.02, size = 3, fontface = "italic") +
+    
+    geom_point(
+        data = subset(plot_data, value > 0),
+        aes(
+            x = x + offset,
+            y = y,
+            size = value,
+            fill = sv,
+            shape = direction
+        ),
+        color = "black",
+        alpha = 0.85,
+        inherit.aes = FALSE
+    ) +
+    
+    scale_fill_manual(
+        values = c("INS" = "gold", "DEL" = "darkblue"),
+        name = "SV type"
+    ) +
+    
+    scale_shape_manual(
+        values = c("gains" = 21, "losses" = 22),
+        name = "Direction"
+    ) +
+    
+    scale_size_continuous(
+        range = c(1.5, 8),
+        name = "Number of events (K)"
+    ) +
+    
+    theme_tree2() +
+    xlim(0, 0.24) + geom_label(
+        data = label_data,
+        aes(
+            x = x,
+            y = y,
+            label = label
+        ),
+        size = 3.5,
+        vjust = 1.5,
+        hjust = ifelse(label_data$sv == "INS", 1.1, -0.1),
+        fill = "beige",
+        inherit.aes = FALSE
+    )
+
+```
+
+
+### SNPs
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+snps_pars = list.files("../pggb_allcommunities/", pattern = "parsimonious_snps.counts.txt", recursive = T, full.names = T)
+snps_pars = lapply(snps_pars, function(x){read.delim(x)})
+result <- bind_rows(snps_pars) %>%
+    group_by(parent, node, branch.length, label, isTip, x, y, branch, angle) %>%
+    summarise(gains = sum(gains), losses = sum(losses), .groups = "drop")
+result$gains = round(result$gains/1000000,1)
+result$losses = round(result$losses/1000000,1)
+dx <- diff(range(p$data$x)) * 0.015
+SNPS = ggtree(tree)
+SNPS$data = SNPS$data %>% left_join(result)
+SNPS$data = merge(SNPS$data, sample_data[,c(3,17)], by.x = "label", by.y = "MyName", all.x = TRUE)
+SNPS$data = SNPS$data %>% mutate(label = if_else(grepl("Node", label), label, Organism.Name))
+SNPS +
+    geom_tiplab(offset = 0.02, size = 3, fontface = "italic") +
+    
+    geom_point(data = SNPS$data,
+        aes(x = x, size = gains),
+        shape = 21,
+        fill = "darkgreen",
+        color = "black",
+        alpha = 0.85
+    ) +
+    
+    geom_point( data = SNPS$data,
+        aes(x = x - dx, size = losses),
+        shape = 21,
+        fill = "lightgreen",
+        color = "black",
+        alpha = 0.85
+    ) +
+    
+    geom_label(
+        aes(
+            label = paste0("+", gains, " / −", losses)
+        ),
+        size = 3,
+        vjust = -0.8,
+        fill = "beige"
+    ) +
+    
+    theme_tree2() +
+    xlim(0, 0.24) +
+    scale_size_continuous(
+        range = c(1.5, 8),
+        name = "Number of events (Mio)"
+    ) +
+    theme(text = element_text(face = "italic"))
+
+```
+
+
+### INVs
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+df = data.frame(shared[shared$N > 1,])
+tree = ape::read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
+df = df %>% replace(. > 0, 1) %>% dplyr::select(4:17)
+df$rPodCre2.1 <- 0
+df <- df[, tree$tip.label, drop=FALSE]
+dat <- phyDat(df, type="USER", levels=c("0","1"), compress = FALSE )
+pm <- parsimony(tree, dat, site = "each")
+results <- data.frame(
+    id = rownames(df),
+    parsimony = pm
+)
+df$nb_species = rowSums(df)
+results_sum = merge(results, df[,c(16), drop = FALSE] %>% rownames_to_column("id"), by = "id") %>% group_by(nb_species, parsimony) %>% summarise(n_distinct(id))
+  
+perfect_sites <- which(pm == 1)
+dat_perfect <- phyDat(df[perfect_sites,c(1:15)], type="USER", levels=c("0","1"), compress=FALSE)
+anc.pars <- anc_pars(tree, dat_perfect)
+tree = makeNodeLabel(tree)
+state_mat <- do.call(rbind, anc.pars$state)
+tip_mat <- do.call(rbind, as.list(anc.pars$data))
+all_mat <- rbind(tip_mat, state_mat)
+rownames(all_mat) = c(tree$tip.label, tree$node.label)
+
+branch_counts <- numeric(nrow(tree$edge))
+for (j in 1:nrow(tree$edge)) {
+  parent <- tree$edge[j,1]
+  child  <- tree$edge[j,2]
+  gain_counts  <- numeric(nrow(tree$edge))
+  loss_counts  <- numeric(nrow(tree$edge))
+  
+  for (j in 1:nrow(tree$edge)) {
+    parent <- tree$edge[j,1]
+    child  <- tree$edge[j,2]
+  
+    gain_counts[j] <- sum(all_mat[parent, ] == 1 & all_mat[child, ] == 2)
+    loss_counts[j] <- sum(all_mat[parent, ] == 2 & all_mat[child, ] == 1)
+  }
+}
+tree$gains <- gain_counts
+tree$losses <- loss_counts
+
+INVS <- ggtree(tree) 
+INVS$data <- INVS$data %>%
+  mutate(gains = 0, losses = 0)
+for (i in 1:nrow(tree$edge)) {
+  child <- tree$edge[i,2]
+  INVS$data$gains[INVS$data$node == child] <- gain_counts[i]
+  INVS$data$losses[INVS$data$node == child] <- loss_counts[i]
+}
+
+INVS$data = merge(INVS$data, sample_data[,c(3,17)], by.x = "label", by.y = "MyName", all.x = TRUE)
+INVS$data = INVS$data %>% mutate(label = if_else(grepl("Node", label), label, Organism.Name))
+INVS$data = INVS$data %>% unique()
+
+dx <- diff(range(INVS$data$x)) * 0.015
+INVS$data = merge(INVS$data, 
+      merge(rbind(countsingletons, countsharedhaps) %>% 
+              group_by(species) %>% 
+              dplyr::summarise(count = sum(count)), 
+            sample_data[,c(3,16,17)], 
+            by.x = "species", 
+            by.y = "MyName"), 
+      by = "Organism.Name", 
+      all.x = TRUE) %>% 
+  mutate(gains = if_else(grepl("Node", label), gains, count)) %>% 
+  mutate(gains = if_else(is.na(gains), 0, gains))
+
+INVS +
+    geom_tiplab(offset = 0.02, size = 3, fontface = "italic") +
+    
+    geom_point(data = INVS$data,
+        aes(x = x, size = gains),
+        shape = 21,
+        fill = "steelblue1",
+        color = "black",
+        alpha = 0.85
+    ) +
+    
+    geom_point( data = INVS$data,
+        aes(x = x - dx, size = losses),
+        shape = 21,
+        fill = "lightblue",
+        color = "black",
+        alpha = 0.85
+    ) +
+    
+    geom_label(
+        aes(
+            label = paste0("+", gains, " / −", losses)
+        ),
+        size = 3,
+        vjust = -0.8,
+        fill = "beige"
+    ) +
+    
+    theme_tree2() +
+    xlim(0, 0.24) +
+    scale_size_continuous(
+        range = c(1.5, 8),
+        name = "Number of events"
+    ) +
+    theme(text = element_text(face = "italic"))
+
+
+
+```
+
+### Combined tree
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+combined_tree <- SVS$DEL
+
+# ---- STEP 2: Extract minimal identifying + event columns from each analysis ----
+
+sv_data <- SVS$DEL$data %>%
+  select(parent, node, branch.length, label, isTip, x, y, branch, angle,
+         INS_gains, INS_losses, DEL_gains, DEL_losses) %>% 
+  mutate(INS_gains = INS_gains/10000, INS_losses = INS_losses/10000, DEL_gains = DEL_gains/10000, DEL_losses = DEL_losses/10000)
+
+snp_data <- SNPS$data %>%
+  select(label, SNP_gains = gains, SNP_losses = losses)
+
+inv_data <- INVS$data %>%
+  select(label, INV_gains = gains, INV_losses = losses) %>%
+  distinct(label, .keep_all = TRUE)   # in case of duplicate rows from earlier merges
+
+# ---- STEP 3: Merge everything into one data frame, keyed by label ----
+combined_data <- sv_data %>%
+  left_join(snp_data, by = "label") %>%
+  left_join(inv_data, by = "label")
+
+combined_tree$data <- combined_data
+
+# ---- STEP 4: Reshape to long format for plotting ----
+plot_data <- combined_data %>%
+  select(x, y,
+         INS_gains, INS_losses,
+         DEL_gains, DEL_losses,
+         SNP_gains, SNP_losses,
+         INV_gains, INV_losses) %>%
+  tidyr::pivot_longer(
+    cols = -c(x, y),
+    names_to = "type",
+    values_to = "value"
+  ) %>%
+  tidyr::separate(type, into = c("sv", "direction"), sep = "_") %>%
+  filter(!is.na(value) & value != 0)
+
+# ---- STEP 5: Offsets so the 8 categories don't overlap on the x-axis ----
+dx <- diff(range(plot_data$x)) * 0.015
+
+offsets <- tibble::tribble(
+  ~sv,   ~direction, ~offset,
+  "INS", "losses",  -4*dx,
+  "INS", "gains",   -3*dx,
+  "DEL", "gains",   -2*dx,
+  "DEL", "losses",  -1*dx,
+  "SNP", "gains",    1*dx,
+  "SNP", "losses",   2*dx,
+  "INV", "gains",    3*dx,
+  "INV", "losses",   4*dx
+)
+
+plot_data <- plot_data %>%
+  left_join(offsets, by = c("sv", "direction"))
+
+# ---- STEP 6: Plot everything on one tree ----
+plot_data <- plot_data %>%
+    mutate(display_value = case_when(
+        sv == "SNP"          ~ paste0(round(value, 1), "M"),          # already in millions
+        sv %in% c("INS","DEL") ~ paste0(round(value, 1), "K"),   # raw counts -> thousands
+        sv == "INV"          ~ as.character(round(value, 0)),         # raw counts
+        TRUE ~ as.character(value)
+    ))
+
+# ---- Plot with numeric labels next to each point ----
+combined_tree = combined_tree +
+    geom_tiplab(offset = 0.02, size = 3, fontface = "italic") +
+    
+    geom_point(
+        data = plot_data,
+        aes(x = x + offset, y = y, size = value, fill = sv, shape = direction),
+        color = "black", alpha = 0.85, inherit.aes = FALSE
+    ) +
+    
+    geom_text(
+        data = plot_data,
+        aes(x = x + offset, y = y, label = display_value),
+        size = 2.5,
+        vjust = -1.2,       # push text just above the point
+        inherit.aes = FALSE
+    ) +
+    
+    scale_fill_manual(
+        values = c("INS" = "gold", "DEL" = "darkblue",
+                   "SNP" = "darkgreen", "INV" = "steelblue1"),
+        name = "Variant type"
+    ) +
+    scale_shape_manual(
+        values = c("gains" = 21, "losses" = 22),
+        name = "Direction"
+    ) +
+    scale_size_continuous(range = c(1.5, 8), name = "Number of events") +
+    theme_tree2() +
+    xlim(0, 0.24)
+
+combined_tree
+
+```
+
+### Combined summary
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+snps_pars_perc = bind_rows(snps_pars) %>%
+  group_by(parent, node, branch.length, label, isTip, x, y, branch, angle) %>%
+  summarise(gains = sum(gains), losses = sum(losses), .groups = "drop") %>%
+  filter(grepl("Node", label)) %>% 
+  mutate(total = gains + losses) %>% 
+  pull(total) %>% 
+  sum() * 100/ 
+  (sum(countSNPchr$count) - bind_rows(snps_pars) %>%
+     group_by(parent, node, branch.length, label, isTip, x, y, branch, angle) %>%
+     summarise(gains = sum(gains), losses = sum(losses), .groups = "drop") %>%
+     filter(!grepl("Node", label)) %>% 
+     mutate(total = gains + losses) %>% 
+     pull(total) %>% 
+     sum())
+
+svs_pars_perc = SVS$DEL$data %>% 
+  filter(grepl("Node", label)) %>% 
+  mutate(total = INS_gains + INS_losses + DEL_gains + DEL_losses) %>% 
+  pull(total) %>% 
+  sum()*100/
+  (sum(countSVchr$count)  - SVS$DEL$data %>% 
+     filter(!grepl("Node", label)) %>% 
+     mutate(total = INS_gains + INS_losses + DEL_gains + DEL_losses) %>% 
+     pull(total) %>% sum())
+
+invs_pars_perc = INVS$data %>% filter(grepl("Node", label)) %>% 
+  mutate(total = gains + losses) %>% 
+  pull(total) %>% 
+  sum()*100/nrow(shared[shared$N > 1,])
+
+
+p11 = data.frame("feature" = c("INVS", "INDELs >=50bp", "SNPs"), "perc" = c(invs_pars_perc, svs_pars_perc, snps_pars_perc)) %>% ggplot(aes(factor(feature, levels = c("INVS", "SNPs", "INDELs >=50bp")), perc)) + geom_col() + theme_bw() + labs(x = "", y = "% of single-transition (homoplasy-free) variants")
+
+pdf("../Figures/Combined_tree.allfeatures.pdf", width = 12, height = 8)
+p11 + combined_tree + plot_layout(widths = c(2,7))
+dev.off()
+
+```
+
+## Verification of variants with number and length of priv and disp nodes (pangenome)
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+p1 = disprivppg %>% group_by(blocks, cat) %>% summarise(count = sum(count), len = sum(len)) %>% reshape2::melt(id.vars = c("blocks", "cat")) %>% filter(variable == "count") %>% ggplot(aes(factor(blocks, levels = c("1", "< 50", ">=50")),value/1000000)) + geom_col() + theme_bw() + labs(x = "Node length (bp)", y = "") + ggtitle("Count (Mio)")
+p2 =  disprivppg %>% group_by(blocks, cat) %>% summarise(count = sum(count), len = sum(len)) %>% reshape2::melt(id.vars = c("blocks", "cat")) %>% filter(variable == "len") %>% ggplot(aes(factor(blocks, levels = c("1", "< 50", ">=50")),value/1000000000)) + geom_col() + theme_bw() + labs(x = "Node length (bp)", y = "") + ggtitle("Length (Gbp)")
+
+p1 + p2
+
+pdf("../Figures/DispPriv_node_length.pdf", width = 9, height = 2)
+p1 + p2
+dev.off()
+```
+
+## Combined variant counts and pangenome counts
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+sv <- varstatschr %>%
+    group_by(SVTYPE) %>%
+    summarise(count = sum(count), total_length = sum(total_length), .groups = "drop") %>%
+    pivot_longer(c(count, total_length), names_to = "variable", values_to = "value") %>%
+    mutate(dataset = "Variants", fill = SVTYPE)
+pg <- disprivppg %>%
+    group_by(blocks) %>%
+    summarise(count = sum(count), total_length = sum(len), .groups = "drop") %>%
+    pivot_longer(c(count, total_length), names_to = "variable", values_to = "value") %>%
+    mutate(dataset = "Pangenome nodes", fill = blocks)
+plot_df <- plot_df %>%
+    mutate(fill     = recode(fill, "< 50" = "<50"),
+           fill     = factor(fill, levels = c(rev(sort(c("SNP", "MNP", "INS", "DEL"))), "1", "<50", ">=50", "INV")),
+           fill_col = if_else(dataset == "Variants", as.character(fill), NA_character_),
+           outline  = if_else(dataset == "Variants", "white", "black"))
+
+p3 = ggplot(plot_df, aes(x = value, y = dataset, group = fill)) +
+    geom_col(aes(fill = fill_col, colour = outline),
+             position = position_fill(reverse = TRUE), linewidth = 0.3) +
+    geom_text(data = filter(plot_df, dataset == "Pangenome nodes"),
+              aes(label = fill),
+              position = position_fill(vjust = 0.5, reverse = TRUE), size = 3) +
+    facet_grid(variable ~ .) +
+    scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+    scale_fill_discrete(na.value = NA, na.translate = FALSE) +
+    scale_colour_identity() +
+    labs(x = NULL, y = NULL, fill = NULL) +
+    theme_bw() + scale_fill_manual(values = c("darkblue", "gold","steelblue1", "red3", "darkgreen")) 
 ```
