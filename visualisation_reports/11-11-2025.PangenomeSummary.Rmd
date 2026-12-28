@@ -112,6 +112,7 @@ pggb_size$pggb_size = as.numeric(pggb_size$X.length)/pggb_size$cretensis_length
 sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
 sample_data$clade=factor(sample_data$clade,levels=c("Balkan","Sicilian-Maltese","Western","Siculus","Muralis","Iberian"))
 chr_map = read.delim("../chromosome_sets/community.chr.map")
+chr_map_named = chr_map %>% mutate(community = paste0("community", community))
 ```
 
 ## 1. How much of each genome is retained in the analysis
@@ -820,19 +821,19 @@ for (i in seq(0,18,1)){
 }
 
 #Which species have the most disp nodes where it is missing
-nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname")  %>% left_join(chr_map) %>% left_join(sample_data[,c(3,16,17)]) %>% unique() %>% ggplot(aes(value,Organism.Name, fill = chromosome)) + geom_col() + theme_bw() + scale_fill_manual(values = brewPalette(n = 19)) + facet_grid(clade~., space = "free", scales = "free") + labs(x = "Dispensable nodes missing only in this species", y = "")
+nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname")  %>% left_join(chr_map_named) %>% left_join(sample_data[,c(3,16,17)]) %>% unique() %>% ggplot(aes(value,Organism.Name, fill = chromosome)) + geom_col() + theme_bw() + scale_fill_manual(values = brewPalette(n = 19)) + facet_grid(clade~., space = "free", scales = "free") + labs(x = "Dispensable nodes missing only in this species", y = "")
 
 #Check how many nodes have how many species
-genome_distribution_all %>% reshape2::melt(id.vars = "nb_species") %>% dplyr::rename("community" = "variable") %>% left_join(chr_map) %>% ggplot(aes(nb_species, value, fill = chromosome)) + geom_col() + scale_fill_manual(values = brewPalette(n=19)) + theme_bw() + labs(x = "Number of species", y  = "Number of dispensable nodes") + theme(text = element_text(size = 14))
+genome_distribution_all %>% reshape2::melt(id.vars = "nb_species") %>% dplyr::rename("community" = "variable") %>% left_join(chr_map_named) %>% ggplot(aes(nb_species, value, fill = chromosome)) + geom_col() + scale_fill_manual(values = brewPalette(n=19)) + theme_bw() + labs(x = "Number of species", y  = "Number of dispensable nodes") + theme(text = element_text(size = 14))
 
 #Compare the busco scores with number of disp nodes where only this species is missing
 busco_results = read.delim("/groups/mpistaff/Zajac/analyses/BUSCO/summary.txt")
-nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname")  %>% left_join(chr_map) %>% left_join(sample_data[,c(3,16,17)]) %>% left_join(busco_results %>% separate(Genome, into = c("MyName", "haplotype"), sep = "#") %>% group_by(MyName) %>% summarise(Complete_Busco = mean(Complete_Busco))) %>% unique() %>% group_by(MyName, Organism.Name, clade) %>% summarise(Complete_Busco = mean(Complete_Busco), value = sum(value)) %>% ggplot(aes(Complete_Busco, value, colour = Organism.Name)) + geom_point(size = 4) + scale_colour_manual(values = brewPalette(15)) + theme_bw() + labs(y = "Number of dispensable nodes missing only in that species", x = "Complete BUSCO % (genomic)", colour = "Species Name") + theme(text = element_text(size = 14))
+nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname")  %>% left_join(chr_map_named) %>% left_join(sample_data[,c(3,16,17)]) %>% left_join(busco_results %>% separate(Genome, into = c("MyName", "haplotype"), sep = "#") %>% group_by(MyName) %>% summarise(Complete_Busco = mean(Complete_Busco))) %>% unique() %>% group_by(MyName, Organism.Name, clade) %>% summarise(Complete_Busco = mean(Complete_Busco), value = sum(value)) %>% ggplot(aes(Complete_Busco, value, colour = Organism.Name)) + geom_point(size = 4) + scale_colour_manual(values = brewPalette(15)) + theme_bw() + labs(y = "Number of dispensable nodes missing only in that species", x = "Complete BUSCO % (genomic)", colour = "Species Name") + theme(text = element_text(size = 14))
 
 #Percentage of disp nodes per species where it is the only one missing
 res = NULL
 for (i in seq(0,18,1)) {value = as.numeric(system(paste("cat", paste0("../pggb_allcommunities/community", i, ".s5000/community", i ,".sorted.allSpecies.nodes.dispensable"), "| wc -l"), intern = TRUE)); comm = paste0("community",i); res = rbind(res, data.frame("community"= comm, value = value))}
-merge(nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname"), res, by = "community") %>% mutate(perc = (value.x  * 100) / value.y) %>% left_join(chr_map) %>% left_join(sample_data[,c(3,16,17)]) %>% unique() %>% ggplot(aes(perc,Organism.Name, colour = chromosome)) + geom_point() + theme_bw() + scale_colour_manual(values = brewPalette(n = 19)) + facet_grid(clade~., space = "free", scales = "free") + labs(x = "Percentage of dispensable nodes missing only in this species", y = "") + theme(text = element_text(size = 14))
+merge(nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname"), res, by = "community") %>% mutate(perc = (value.x  * 100) / value.y) %>% left_join(chr_map_named) %>% left_join(sample_data[,c(3,16,17)]) %>% unique() %>% ggplot(aes(perc,Organism.Name, colour = chromosome)) + geom_point() + theme_bw() + scale_colour_manual(values = brewPalette(n = 19)) + facet_grid(clade~., space = "free", scales = "free") + labs(x = "Percentage of dispensable nodes missing only in this species", y = "") + theme(text = element_text(size = 14))
 
 #How many nodes each clade shares with Tiliguerta
 df = merge(disp[disp$rPodTil1 == 1,c(1:15)] %>% rownames_to_column("node") %>% reshape2::melt(id.vars = "node") %>% filter(value == 1), sample_data[,c(16,17)], by.x = "variable", by.y = "MyName") 
@@ -880,7 +881,7 @@ df %>%
     values = c(
       private = "#cc79a7",
       dispensable = "orange",
-      core = "#0072b2",))
+      core = "#0072b2"))
 ```
 
 ## 12. TEs in private/disp/core

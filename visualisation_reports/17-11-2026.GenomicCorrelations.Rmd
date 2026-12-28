@@ -13,7 +13,7 @@ output:
 
 # This notebook aims to evaluate and analyse SV data
 
-```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+```{r setup0, echo=FALSE, include=FALSE, warning=FALSE}
 library(vcfR)
 library(utils)
 library(dplyr)

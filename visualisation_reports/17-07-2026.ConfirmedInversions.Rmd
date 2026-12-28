@@ -458,7 +458,7 @@ result <- data.frame(
 ```{r, fig.height=5, fig.width=7}
 df = data.frame(shared[shared$N > 1,])
 tree = ape::read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
-df = df %>% replace(. > 0, 1) %>% dplyr::select(3:16)
+df = df %>% replace(. > 0, 1) %>% dplyr::select(4:17)
 df$rPodCre2.1 <- 0
 df <- df[, tree$tip.label, drop=FALSE]
 dat <- phyDat(df, type="USER", levels=c("0","1"), compress = FALSE )
