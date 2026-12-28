@@ -26,6 +26,7 @@ library(ggbeeswarm)
 library(data.table)
 library(DT)
 library(phangorn)
+library(ggtree)
 source("functions.R")
 
 sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
@@ -778,6 +779,7 @@ pg <- disprivppg %>%
     summarise(count = sum(count), total_length = sum(len), .groups = "drop") %>%
     pivot_longer(c(count, total_length), names_to = "variable", values_to = "value") %>%
     mutate(dataset = "Pangenome nodes", fill = blocks)
+plot_df = bind_rows(sv, pg)
 plot_df <- plot_df %>%
     mutate(fill     = recode(fill, "< 50" = "<50"),
            fill     = factor(fill, levels = c(rev(sort(c("SNP", "MNP", "INS", "DEL"))), "1", "<50", ">=50", "INV")),

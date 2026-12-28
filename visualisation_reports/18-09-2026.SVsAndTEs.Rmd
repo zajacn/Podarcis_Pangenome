@@ -607,14 +607,14 @@ dev.off()
 
 ```{r}
 pdf("../Figures/TEs_length_proportions_per_species.pdf", height = 10, width = 15)
-insertions %>% group_by(species, repeat_class, Category,LEN_blocks ) %>% summarise(count = n_distinct(CHROM,POS, LEN)) %>% ggplot(aes(LEN_blocks, count, fill = repeat_class)) + geom_col(position = "fill") + scale_fill_manual(values = TES_pallete, na.value = "black") + labs(y = "Fraction", x = "blocks", fill = "repeats") + theme_bw() +  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + facet_wrap(~species)
+insertions %>% group_by(species, repeat_class, Category,LEN_blocks ) %>% summarise(count = n_distinct(CHROM,POS, ALTLEN)) %>% ggplot(aes(LEN_blocks, count, fill = repeat_class)) + geom_col(position = "fill") + scale_fill_manual(values = TES_pallete, na.value = "black") + labs(y = "Fraction", x = "blocks", fill = "repeats") + theme_bw() +  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + facet_wrap(~species)
 dev.off()
 
 pdf("../Figures/TEs_length_abundance_per_species.pdf", height = 11, width = 10)
 ggplot() +
     geom_histogram(
         data = insertions,
-        aes(x = LEN, y = after_stat(count), fill = repeat_class),
+        aes(x = ALTLEN, y = after_stat(count), fill = repeat_class),
         bins = 100
     ) + scale_fill_manual(
         values = TES_pallete,

@@ -26,7 +26,27 @@ library(ggbeeswarm)
 library(data.table)
 library(DT)
 library(parallel)
-source("../scripts/functions.R")
+library(ape)
+source("functions.R")
+
+theme_pub <- function(base_size = 7, base_family = "Helvetica") {
+  theme_bw(base_size = base_size, base_family = base_family) +
+    theme(
+      axis.line        = element_line(linewidth = 0.3, colour = "black"),
+      axis.ticks       = element_line(linewidth = 0.3, colour = "black"),
+      axis.text        = element_text(size = base_size - 1, colour = "black"),
+      axis.title       = element_text(size = base_size, colour = "black"),
+      strip.background = element_rect(fill = "grey95", colour = NA),
+      strip.text       = element_text(size = base_size - 1, face = "bold", margin = margin(2,2,2,2)),
+      panel.spacing    = unit(0.3, "lines"),
+      legend.position  = "bottom",
+      legend.title     = element_blank(),
+      legend.text      = element_text(size = base_size - 1),
+      legend.key.size  = unit(0.3, "cm"),
+      plot.title       = element_text(size = base_size + 1, face = "bold")
+    )
+}
+
 
 # Metadata
 sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
@@ -990,7 +1010,7 @@ ggsave("../Figures/pairwise_correlations_by_arm.pdf", p_range + theme(axis.text.
 
 #2. SVs, RecombRate, TEs, Phylogenetic discordance
 
-```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+```{r setup2, echo=FALSE, include=FALSE, warning=FALSE}
 
 # =================================================================
 # STEP 2: Merge with analysis above

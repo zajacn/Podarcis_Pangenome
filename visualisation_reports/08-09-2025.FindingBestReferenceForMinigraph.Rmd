@@ -43,6 +43,9 @@ library(patchwork)
 library(ggnewscale)
 library(tidytree)
 library(ezRun)
+library(rtracklayer)
+library(ggh4x)
+library(viridis)
 
 busco_files = list.files("/groups/mpistaff/Zajac/analyses/BUSCO/", pattern = "short_summary.specific.squamata_odb12", recursive = TRUE)[!grepl("sexchr", list.files("/groups/mpistaff/Zajac/analyses/BUSCO/", pattern = "short_summary.specific.squamata_odb12", recursive = TRUE))]
 busco_files = busco_files[grepl(".txt", busco_files)]
@@ -253,11 +256,11 @@ all_syns = NULL
 for (i in list.files("../SYRI/", pattern = ".summary", recursive = TRUE)){
   name1 = sapply(str_split(str_remove(sapply(str_split(i , "/"), .subset, 2), "syri.summary"), "_"), .subset, 1)
   name2 = sapply(str_split(str_remove(sapply(str_split(i , "/"), .subset, 2), "syri.summary"), "_"), .subset, 2)
-  df = readLines(paste0("../SYRI/",i))[3]
-  df = data.frame(str_split(df, "\t"))[c(-1, -2), , drop = FALSE] 
-  colnames(df) = c("Results")
-  df = df %>% mutate("Hap" = c(name1, name2))
-  all_syns = rbind(all_syns,df)
+  dtf = readLines(paste0("../SYRI/",i))[3]
+  dtf = data.frame(str_split(dtf, "\t"))[c(-1, -2), , drop = FALSE] 
+  colnames(dtf) = c("Results")
+  dtf = dtf %>% mutate("Hap" = c(name1, name2))
+  all_syns = rbind(all_syns,dtf)
 }
 sizes = NULL
 for (i in list.files("../chromosome_sets/", patter = "fai", recursive = T)[grep("unmasked/community", list.files("../chromosome_sets/", patter = "fai", recursive = T))]){

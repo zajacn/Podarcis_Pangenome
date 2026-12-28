@@ -26,7 +26,7 @@ library(ggbeeswarm)
 library(data.table)
 library(DT)
 library(parallel)
-source("../scripts/functions.R")
+source("functions.R")
 library(ape)
 
 # Metadata
@@ -827,7 +827,7 @@ fdm_final <- fdm_per_P1 %>%
   group_by(Focal_genome, Compared_clade, Chr, block) %>%
   slice_max(order_by = n_hi_bins, n = 1, with_ties = FALSE) %>%
   ungroup() %>%
-  rename(P1_used = P1) %>%
+  dplyr::rename(P1_used = P1) %>%
   mutate(prop_hi = n_hi_bins / n_bins,
          chr_category = case_when(
            Chr %in% as.character(1:14)  ~ "acrocentrics",
@@ -863,7 +863,7 @@ fdm_with_pg_merged = readRDS("../SYRI/Dsuite/Dinvestigate_50kb/fdm_combined_with
 
 #3. Linear mixed effects model
 
-```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+```{r setup2, echo=FALSE, include=FALSE, warning=FALSE}
 # =================================================================
 # STEP 1: Load packages
 # =================================================================
@@ -1408,7 +1408,7 @@ check_model <- function(m, data, label) {
   print(c(converged = isTRUE(m$sdr$pdHess),
           singular  = performance::check_singularity(m)))
   sim <- simulateResiduals(m, n = 500)
-  pdf(file.path(fig_dir, paste0("GLMM_08_dharma_", label, ".pdf")), width = 10, height = 5)
+  pdf(file.path(paste0("../Figures/GLMM_08_dharma_", label, ".pdf")), width = 10, height = 5)
   plot(sim)
   for (v in c("rec_z_s", "te_pct_s", "indel_dens_s")) plotResiduals(sim, form = data[[v]], xlab = v)
   plotResiduals(sim, form = data$arm, xlab = "arm")
@@ -1950,7 +1950,7 @@ p_nc <- ggplot(slopes_nc, aes(estimate, type, colour = type == "acrocentrics (1-
                                           te_pct_s = "Repeats/TEs"))) +
   labs(x = "Effect per SD (log-odds, 95% CI)", y = NULL)
 p_nc
-ggsave(file.path(fig_dir, "GLMM_15_nonacro_effects_by_type.pdf"), p_nc, width = 10, height = 6)
+ggsave(file.path("../Figures/GLMM_15_nonacro_effects_by_type.pdf"), p_nc, width = 10, height = 6)
 
 ## 12.7 Diagnostics
 simA_nc <- simulateResiduals(mA_nc_main, n = 500); plot(simA_nc); testDispersion(simA_nc)

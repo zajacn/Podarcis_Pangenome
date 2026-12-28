@@ -369,15 +369,7 @@ colour_scheme = setNames(c("cyan4","green","magenta2","brown","cyan4","brown","m
 
 # Exploratory analysis {.tabset}
 
-## 1. Variation between species
-
-```{r}
-
-combined[combined$cat == "genome_wide",] %>% ggplot(aes(sample,rho)) + facet_grid(~clade, space = "free", scales = "free") + geom_boxplot() + ggtitle("Genome-wide")
-
-```
-
-## 2. Correlation with chromosome length
+## 1. Correlation with chromosome length
 
 ```{r, fig.width=15, fig.height=15}
 
@@ -385,7 +377,7 @@ merge(recomb, beds %>% group_by(Focal_genome, Focal_chr) %>% dplyr::summarise(En
 
 ```
 
-## 3. Genome wide vs centromeres
+## 2. Genome wide vs centromeres
 
 ```{r}
 
@@ -393,7 +385,7 @@ combined2[combined2$cat %in% c("within centromeres", "surrounding centromeres"),
 
 ```
 
-## 3.2. Genome wide vs centromeres
+## 2.2. Genome wide vs centromeres
 
 ```{r}
 
@@ -401,7 +393,7 @@ combined2[combined2$cat %in% c("within centromeres", "surrounding centromeres"),
 
 ```
 
-## 4. Within inversions
+## 3. Within inversions
 
 ```{r, fig.height=15, fig.width=15}
 
@@ -409,7 +401,7 @@ ggplot(combined[combined$cat != "genome_wide",], aes(factor(cat, levels = c("gen
 
 ```
 
-## 4.2. Within inversions
+## 3.2. Within inversions
 
 ```{r, fig.height=15, fig.width=15}
 
@@ -441,8 +433,7 @@ dev.off()
 ```
 
 
-
-## 5. Correlation with SVs
+## 4. Correlation with SVs
 
 ```{r, fig.width=15, fig.height=12}
 
@@ -450,7 +441,7 @@ kary %>% ggplot(aes(Value, rho)) + geom_point(alpha = 1/20) + facet_wrap(~sample
 
 ```
 
-## 6. Correlation with Repeats
+## 5. Correlation with Repeats
 
 ```{r, fig.width=15, fig.height=12}
 
@@ -459,57 +450,7 @@ merge(recomb, repeats, by.x = c("chromosome", "window_start", "window_end"), by.
 
 ```
 
-
-## 7. Correlation with phylogenetically discordant signal
-
-
-```{r, fig.width=12, fig.height=15}
-
-xx %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
-
-```
-
-
-## 8. Distribution of phylognetic signal along chromosomes
-
-
-```{r, fig.width=12, fig.height=10}
-
-for (i in unique(recomb$sample)){
-  vv = max(recomb[recomb$sample == i,]$rho)
-  print(recomb[recomb$sample == i,] %>% 
-    ggplot(aes(window_start, rho)) + 
-    geom_line() + 
-    geom_segment(data = invs[grepl(i, invs$species_list),] %>% 
-                   mutate(chromosome = str_remove(chr, "rPodCre2.1#1#")),
-                 aes(x = start_species_syri, xend = end_species_syri, y = vv, yend = vv),
-                 color = "red",
-                 linewidth = 3) + 
-    facet_grid(chromosome~.)+ ggtitle(i)) 
-}
-
-```
-
-## 9. Correlation with introgressed regions
-
-
-```{r, fig.width=12, fig.height=15}
-
-#This needs to be edited for values that are exactly confirmed with fstatistics
-
-pA = xx[xx$Focal_genome == "rPodTil1" & xx$Compared_clade %in% c("Western", "Iberian"),] %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + ggtitle("Podarcis tiliguerta")
-
-
-pB =  xx[xx$Focal_genome == "rPodFil1" & xx$Compared_clade %in% c("Balkan", "Western", "Sicilian-Maltese"),] %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + ggtitle("Podarcis filfolensis")
-
-pC =  xx[xx$Focal_genome == "rPodRaf1" & xx$Compared_clade %in% c("Muralis", "Siculus", "Sicilian-Maltese"),] %>% ggplot(aes(window_description, rho)) + geom_boxplot(outliers = F) + facet_wrap(~Focal_genome, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)) + ggtitle("Podarcis raffonei")
-
-pA + pB + pC
-
-```
-
-
-## 10. Correlation between recombrate estimated from reads and assemblies
+## 6. Correlation between recombrate estimated from reads and assemblies
 
 
 ```{r, fig.width=12, fig.height=15}

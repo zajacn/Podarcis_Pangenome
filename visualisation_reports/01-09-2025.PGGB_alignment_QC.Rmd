@@ -564,7 +564,7 @@ for (i in  list.files("../pggb_allcommunities/community16.s1000/", pattern = "SN
     pggb_1 = cbind(data.frame(pggb_1@fix), data.frame(pggb_1@gt)) %>% 
       mutate(ALTLEN = nchar(ALT), REFLEN=nchar(REF)) %>% 
       separate(INFO, into = c("LEN", "TYPE"), sep = ";")
-    pggb_1$TYPE == "TYPE=snp"
+    pggb_1$TYPE = "TYPE=snp"
     pggb_1$Sparam = x
     tmp = rbind(tmp, pggb_1)
     }
@@ -865,7 +865,7 @@ pcas = NULL
 for (x in c("STRICT", "STRICTPLUS","DEFAULT", "LENIENT")){
   org = read.vcfR(paste0("../SV_intersects/merged.", x, ".vcf"))
   org = cbind(data.frame(org@fix), data.frame(org@gt))  %>% mutate(SUPP = str_extract(INFO, "(?<=\\bSUPP=)[^;]+"))
-  snps_num_t = org[org$SUPP >= 2,c(10:23)] %>% mutate(across(everything() , ~ sapply(str_split(., ":"), .subset, 1)))
+  snps_num_t = org[as.numeric(org$SUPP) >= 2,c(10:23)] %>% mutate(across(everything() , ~ sapply(str_split(., ":"), .subset, 1)))
   snps_num_t = data.frame(t(snps_num_t %>% dplyr::mutate(across(everything(), ~ case_when(. == "0|0" ~ 0, . == "0" ~ 0, . == "1|1" ~ 1, . == "1" ~ 1,  . == "0|1" ~ 1, . == "1|0" ~ 1, . == ".|1" ~ 1, . == "0|."~ 0, . == ".|0" ~ 0, . == "1|." ~ 1 )))))
   N_rows <- nrow(snps_num_t)
   N_cols <- ncol(snps_num_t)

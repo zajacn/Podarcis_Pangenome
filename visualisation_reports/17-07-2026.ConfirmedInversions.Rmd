@@ -30,7 +30,13 @@ library(ggbeeswarm)
 library(data.table)
 library(DT)
 library(parallel)
-source("../scripts/functions.R")
+library(ggh4x)
+library(ggh4x)
+library(phangorn)
+library(ggtree)
+library(rtracklayer)
+library(ggpubr)
+source("functions.R")
 
 # Metadata
 sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
@@ -84,6 +90,16 @@ all_invs <- read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.cluster
   mutate(n_species = n_distinct(genome),
          shared_between_species = if_else(n_species > 1, "shared", "unique")) %>%
   ungroup()
+
+#For separate use create the shared matrix
+shared = all_invs[all_invs$is_singleton == "FALSE",] %>% 
+    dplyr::select("species","chr", "max_start" ,"min_end", "mean_length") %>% 
+    separate(species, into = c("species", "haplotype", "chr"), sep = "#") %>%
+    dplyr::select(1,3,4,5,6) %>% 
+    unique() %>% 
+    pivot_wider(names_from = species, values_from = mean_length) %>% 
+    replace(is.na(.),0) %>% mutate(across(c(4:17), ~ if_else(. > 0, 1,0))) %>%
+    mutate(N = rowSums(.[4:17])) 
 
 # 1. Flip REFERENCE coordinates: chr/start/end AND chr/max_start/min_end
 # ---------------------------------------------------------------
@@ -191,7 +207,7 @@ df <- zyg %>%
   group_by(genome, category2) %>%
   mutate(total = sum(n), prop = n / total) %>%
   ungroup() %>%
-  rename(species = genome, variable = zygosity, value = prop)
+  dplyr::rename(species = genome, variable = zygosity, value = prop)
 
 df$species <- sample_data$Organism.Name[match(df$species, sample_data$MyName)]
 df$clade   <- sample_data$clade[match(df$species, sample_data$Organism.Name)]
@@ -400,10 +416,47 @@ lp
 
 ```
 
+# How far are inversions from centromeres
+
+```{r, fig.height=5, fig.width=7}
+
+invs %>% 
+  left_join(centrs %>% mutate(species = paste0(Species, "#", Chr)) %>% 
+              dplyr::select(6,3,4) %>% unique()) %>% 
+  mutate(mid_point_invs = start + (end - start)/2, 
+         mid_point_centr = centromere_start + (centromere_end - centromere_start)/2) %>% 
+  mutate(diff = abs(mid_point_centr -mid_point_invs)) %>% 
+  filter(!is.na(diff)) %>% group_by(shared_between_species) %>% 
+  summarise(median(diff))
+
+```
+
+
+```{r, fig.height=5, fig.width=7}
+
+invgr = makeGRangesFromDataFrame(invs[,c(6,7,8,19)] %>% mutate(category = "INV"), seqnames.field = "species", start.field = "start_species_syri", end.field = "end_species_syri", keep.extra.columns = T)
+centrsgr = makeGRangesFromDataFrame(centrs[,c(1:4)] %>% mutate(seqname = paste0(Species, "#", Chr)) %>% unique(), seqnames.field = "seqname", start.field = "centromere_start", end.field = "centromere_end")
+hits = findOverlaps(invgr, centrsgr)
+query_hits   <- invgr[queryHits(hits)]
+subject_hits <- centrsgr[subjectHits(hits)]
+overlaps <- pintersect(query_hits, subject_hits)
+
+result <- data.frame(
+  query_seqname   = as.character(seqnames(query_hits)),
+  query_start     = start(query_hits),
+  query_end       = end(query_hits), shared = query_hits$shared_between_species,
+  subject_seqname = as.character(seqnames(subject_hits)),
+  subject_start   = start(subject_hits),
+  subject_end     = end(subject_hits),
+  overlap_length  = width(overlaps)
+) %>% unique()
+
+```
+
 # How many are concordant with species tree
 
 ```{r, fig.height=5, fig.width=7}
-df = data.frame(shared_species[shared_species$N > 1,])
+df = data.frame(shared[shared$N > 1,])
 tree = ape::read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
 df = df %>% replace(. > 0, 1) %>% dplyr::select(3:16)
 df$rPodCre2.1 <- 0
@@ -608,43 +661,6 @@ llll
 dev.off()
 ```
 
-# How far are inversions from centromeres
-
-```{r, fig.height=5, fig.width=7}
-
-invs %>% 
-  left_join(centrs %>% mutate(species = paste0(Species, "#", Chr)) %>% 
-              dplyr::select(5,3,4) %>% unique()) %>% 
-  mutate(mid_point_invs = start + (end - start)/2, 
-         mid_point_centr = centromere_start + (centromere_end - centromere_start)/2) %>% 
-  mutate(diff = abs(mid_point_centr -mid_point_invs)) %>% 
-  filter(!is.na(diff)) %>% group_by(shared_between_species) %>% 
-  summarise(median(diff))
-
-```
-
-
-```{r, fig.height=5, fig.width=7}
-
-invgr = makeGRangesFromDataFrame(invs[,c(6,7,8,19)] %>% mutate(category = "INV"), seqnames.field = "species", start.field = "start_species_syri", end.field = "end_species_syri", keep.extra.columns = T)
-centrsgr = makeGRangesFromDataFrame(centrs[,c(1:4)] %>% mutate(seqname = paste0(Species, "#", Chr)) %>% unique(), seqnames.field = "seqname", start.field = "centromere_start", end.field = "centromere_end")
-hits = findOverlaps(invgr, centrsgr)
-query_hits   <- invgr[queryHits(hits)]
-subject_hits <- centrsgr[subjectHits(hits)]
-overlaps <- pintersect(query_hits, subject_hits)
-
-result <- data.frame(
-  query_seqname   = as.character(seqnames(query_hits)),
-  query_start     = start(query_hits),
-  query_end       = end(query_hits), shared = query_hits$shared_between_species,
-  subject_seqname = as.character(seqnames(subject_hits)),
-  subject_start   = start(subject_hits),
-  subject_end     = end(subject_hits),
-  overlap_length  = width(overlaps)
-) %>% unique()
-
-```
-
 # Repeats in Inversions
 
 ```{r, fig.height=5, fig.width=7}
@@ -659,7 +675,7 @@ repeats_gr <- makeGRangesFromDataFrame(repeats[,c(15,2,3,6)],
                                        end.field = "positioninquery_end", 
                                        keep.extra.columns = T)
 
-all_invs_gr <- makeGRangesFromDataFrame(all_invs[,c("species", "start_species_syri", "end_species_syri", "shared_between_species")], 
+all_invs_gr <- makeGRangesFromDataFrame(invs[,c("species", "start_species_syri", "end_species_syri", "shared_between_species")], 
                                      seqnames.field  =  "species", start.field = "start_species_syri", end.field = "end_species_syri", keep.extra.columns = T
 )
 hits = findOverlaps(all_invs_gr, repeats_gr)
@@ -685,7 +701,7 @@ inv_overlap = result %>% group_by(query_seqname, query_start, query_end, shared)
 
 p = rbind(inv_overlap %>% 
     dplyr::rename("seqnames" = "query_seqname") %>% 
-    mutate("Feature" = if_else(shared == "Yes", "shared INV", "unique INV"), seqnames = paste0(sapply(str_split(seqnames, "#"), .subset, 1), "#", sapply(str_split(seqnames, "#"), .subset, 2)), perc_overlap = (overlap_length*100)/(query_end - query_start))  %>% 
+    mutate("Feature" = if_else(shared == "shared", "shared INV", "unique INV"), seqnames = paste0(sapply(str_split(seqnames, "#"), .subset, 1), "#", sapply(str_split(seqnames, "#"), .subset, 2)), perc_overlap = (overlap_length*100)/(query_end - query_start))  %>% 
     group_by(Feature, seqnames) %>% 
     dplyr::summarise(perc_overlap = mean(perc_overlap)), summary_repeats_final %>% #you need to load summary_repeats_final from a Distribution script
         group_by(Focal_genome, Focal_hap) %>% 
@@ -711,26 +727,6 @@ pdf("../Figures/Fig4.pdf", width = 21, height = 18)
 (((ll / lll) | lp) + plot_layout(widths = c(1,5))) / (lpp | p | llll)  + plot_layout(heights = c(3,2))
 dev.off()
 
-
-```
-
-#Proportion of core disp and private in each inversion
-
-```{r, fig.height=5, fig.width=7}
-
-list_of_chr = unique(invs$species)
-list_of_files = list.files("../PhyloTree/GenomicMosaicism/", pattern = ".paths.order.length.txt", full.names = T)
-
-divergence_in_inversions = NULL
-for (i in list_of_chr){
-  inversions = invs[invs$species == i,c(10,11,12)]
-  file_of_nodes = list_of_files[grepl(paste0(i,".paths"),list_of_files)]
-  if (nrow(inversions) > 0){
-    file_of_nodes = fread(file_of_nodes)
-  }
-  summary_of_nodes = apply(inversions, 1, function(x) file_of_nodes[file_of_nodes$start >= x[["subject_start"]] & file_of_nodes$end <= x[["subject_end"]],] %>% group_by(cat) %>% summarise(length = sum(V2)) %>% mutate(species = x[["species"]],subject_start = x[["subject_start"]], subject_end = x[["subject_end"]]))
-  divergence_in_inversions = rbind(divergence_in_inversions,summary_of_nodes)
-}
-
+#lpp is recombination (see recombrate notebook)
 ```
 

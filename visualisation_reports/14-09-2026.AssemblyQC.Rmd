@@ -33,6 +33,7 @@ library(utils)
 library(reshape2)
 library(ezRun)
 library(data.table)
+library(ggbeeswarm)
 
 # Load data
 tree = "/groups/mpistaff/Zajac/genomes/mashtree.bootstrap.haplotypes.nwk"

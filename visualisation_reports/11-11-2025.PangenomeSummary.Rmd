@@ -27,7 +27,13 @@ library(data.table)
 library(DT)
 library(circlize)
 library(ComplexHeatmap)
+library(ggrepel)
+library(ape)
+library(phangorn)
+library(ggpubr)
+library(ggtree)
 source("functions.R")
+
 
 cov_minimap2 = NULL
 for (i in seq(0,18,1)){
@@ -151,7 +157,7 @@ for (i in seq(0,18,1)){
     pggb_SV=data.frame(pggb_SV@fix)
     pggb_MNP=read.vcfR(paste0("../pggb_allcommunities/community", i, ".s5000/community", i, ".", x, ".pggb.waved.norm.MNP.vcf"))
     pggb_MNP=data.frame(pggb_MNP@fix)
-    pggb_all = rbind(pggb_SNP[,c(1,2)] %>% mutate(cat = "SNP"), pggb_SV[,c(1,2)] %>% mutate(cat = "MNP"), pggb_MNP[,c(1,2)] %>% mutate(cat = "SV"))
+    pggb_all = rbind(pggb_SNP[,c(1,2)] %>% mutate(cat = "SNP"), pggb_SV[,c(1,2)] %>% mutate(cat = "SV"), pggb_MNP[,c(1,2)] %>% mutate(cat = "MNP"))
     pggb_all = makeGRangesFromDataFrame(pggb_all, seqnames.field = "CHROM", start.field = "POS", end.field = "POS", keep.extra.columns = T)
     hits = findOverlaps(pggb_all, dp)
     query_hits   <- pggb_all[queryHits(hits)]
@@ -218,6 +224,7 @@ growth_curve$clade = factor(growth_curve$clade, levels = rev(c("Siculus", "Mural
 pdf("../Figures/PG_size_perSpecies.pdf", width = 5, height = 8)
 ggplot(growth_curve, aes(value,sample, fill = variable)) + geom_col() + facet_grid(clade~., scales = "free", space = "free") + scale_fill_manual(values = c("#0072b2", "orange","#cc79a7")) + theme_bw() + theme(axis.text.y = element_text(face = "italic"), legend.position = "top") + labs(x = "Genome length (%)", y = "", fill = "Class")
 dev.off()
+
 ```
 
 ## 4. What is core/dispensable/private but per chromosome
@@ -774,107 +781,13 @@ df %>% group_by(species1,species2, clade) %>% summarise(shared_percentage = mean
 dev.off()
 ```
 
-
-## 10. Phylogenetically congruent dispensable nodes - visualising 04_parsimonious.dispnodes.R
-
-```{r, fig.height=7, fig.width=15, echo=FALSE, warning=FALSE}
-
-all_nonp = NULL
-for (i in list.files("../pggb_allcommunities/", pattern = "nonparsimonious*", recursive = T)){
-  df = read.delim(paste0("../pggb_allcommunities/",i))
-  if (is.null(all_nonp)){
-    all_nonp = df
-  } else {
-   all_nonp = merge(all_nonp, df, by = "genome", all = TRUE) 
-  }
-}
-all_nonp = data.frame(nonp_genome = rowSums(all_nonp %>% column_to_rownames("genome")))
-genom_size = NULL
-for (i in list.files("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/", pattern = "*.fai")) {
-  name = str_remove(i, ".all.fasta.fai")
-  value = as.character(tail(read_delim(paste0("/groups/mpistaff/Zajac/genomes/ncbi_dataset/data/ALL_corrected_unmasked/", i)), n = 1)[,3])
-  df = data.frame("hap" = name, "size" = value)
-  genom_size = rbind(genom_size, df)
-}
-all_nonp = merge(all_nonp %>% rownames_to_column("genome"), genom_size %>% mutate(genome = sapply(str_split(hap, "#"), .subset, 1)) %>% group_by(genome) %>% summarise(size = mean(as.numeric(size))), by = "genome") %>% mutate(perc = (nonp_genome * 100)/size)
-sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
-all_nonp = merge(all_nonp, sample_data[,c(3,17)], by.x = "genome", by.y = "MyName") %>% unique()
-all_nonp$Organism.Name = factor(all_nonp$Organism.Name, levels = c("Podarcis cretensis", "Podarcis erhardii", "Podarcis gaigeae", "Podarcis melisellensis","Podarcis filfolensis", "Podarcis raffonei" , "Podarcis lilfordi", "Podarcis pityusensis", "Podarcis tiliguerta", "Podarcis siculus",  "Podarcis muralis", "Podarcis muralis nigriv.", "Podarcis liolepis", "Podarcis bocagei" ,"Podarcis vaucheri"))
-
-pdf("../Figures/Phylogenetically_disc_disp_genome.pdf", height = 6, width = 6)
-all_nonp %>% ggplot(aes(perc, Organism.Name)) + geom_col(colour = "black", fill = "black") + theme_bw() + theme(text = element_text(size = 20), axis.text.y = element_text(face = "italic"), title = element_text(size = 9))  + labs(x = "Percentage of genome size", y = "Species") + ggtitle("Phylogenetically discordant dispensable genome")
-dev.off()
-
-pdf("../Figures/disc_disp_genome_vs_priv.pdf", height = 6, width = 9)
-merge(growth_curve[,c(1,3)], all_nonp, by.x = "sample", by.y = "Organism.Name") %>% mutate(perc_priv = (private * 100)/size) %>% ggplot(aes(perc, perc_priv)) + geom_point(size = 3) + theme_bw() + labs(y = "Percentage of private genome",x = "Percentage of phylogenetically discordant dispensable genome") + theme(text = element_text(size = 20)) + geom_smooth(method=lm , color="red", se=FALSE) + stat_cor()
-dev.off()
-
-## Load parsimonious nodes
-sample_data = read.delim("/groups/mpistaff/Zajac/genomes/sample_data.tsv")
-pars_nodes = NULL
-for (i in list.files("../pggb_allcommunities/", pattern = "parsimonious_dispnodes.gains.losses.txt", recursive = T)){
-  dispnodes = read.delim(paste0("../pggb_allcommunities/", i))
-  if (is.null(pars_nodes)){
-    pars_nodes = dispnodes
-  } else {
-    pars_nodes = merge(pars_nodes, dispnodes[,c(4,10,11)], by = "label")
-    pars_nodes$gains = pars_nodes$gains.x + pars_nodes$gains.y
-    pars_nodes$losses = pars_nodes$losses.x + pars_nodes$losses.y
-    pars_nodes = pars_nodes[,c(1:9,14,15)]
-  }
-}
-tree = ape::read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
-p <- ggtree(tree) 
-p$data = merge(p$data, pars_nodes, by = colnames(pars_nodes)[c(2:9)])
-p$data = merge(sample_data[,c(3,17)], p$data, by.y = "label.x", by.x = "MyName", all.y = TRUE) %>% mutate(label = if_else(grepl("Node", label.y), label.y, Organism.Name)) %>% dplyr::select(3:10,12:14)
-p$data = p$data %>% unique()
-
-pdf("../Figures/Disp_nodes_phylogenetically_congruent_tree.pdf", width = 15, height = 11)
-p +
-    geom_tiplab(offset = 0.02, size = 5, fontface = "italic") +
-    
-    geom_point(data = p$data,
-               aes(x = x, size = gains),
-               shape = 21,
-               fill = "darkgreen",
-               color = "black",
-               alpha = 0.85
-    ) +
-    
-    geom_point( data = p$data,
-                aes(x = x - dx, size = losses),
-                shape = 21,
-                fill = "lightgreen",
-                color = "black",
-                alpha = 0.85
-    ) +
-    
-    geom_label(
-        aes(
-            label = paste0("+", gains, " / −", losses)
-        ),
-        size = 5,
-        vjust = -0.8,
-        fill = "beige"
-    ) +
-    
-    theme_tree2() +
-    xlim(0, 0.24) +
-    scale_size_continuous(
-        range = c(1.5, 8),
-        name = "Number of events (Mio)"
-    ) +
-    theme(text = element_text(face = "italic"))
-dev.off()
-```
-
-## 11. Dispensable nodes - how many shared between how many species
+## 10. Dispensable nodes - how many shared between how many species
 
 ```{r, fig.height=7, fig.width=15, echo=FALSE, warning=FALSE}
 
 genome_distribution_all = data.frame(nb_species = seq(2,14,1))
 nb_nodes_only_one_species_missing_all = data.frame(rowname = sample_data$MyName[c(1:2,4,6:13,15:18)])
-for (i in seq(0,18,1)[17:18]){
+for (i in seq(0,18,1)){
     files = list.files(paste0("../pggb_allcommunities/community", i, ".s5000/"), pattern = ".paths", full.names = T)[!grepl("#|all|sorted.paths", list.files(paste0("../pggb_allcommunities/community", i, ".s5000/"), pattern = ".paths"))]
   disp = list.files(paste0("../pggb_allcommunities/community", i, ".s5000/"), pattern = "dispensable", full.names = T)
   disp = fread(disp, header = F)
@@ -917,6 +830,7 @@ busco_results = read.delim("/groups/mpistaff/Zajac/analyses/BUSCO/summary.txt")
 nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname")  %>% left_join(chr_map) %>% left_join(sample_data[,c(3,16,17)]) %>% left_join(busco_results %>% separate(Genome, into = c("MyName", "haplotype"), sep = "#") %>% group_by(MyName) %>% summarise(Complete_Busco = mean(Complete_Busco))) %>% unique() %>% group_by(MyName, Organism.Name, clade) %>% summarise(Complete_Busco = mean(Complete_Busco), value = sum(value)) %>% ggplot(aes(Complete_Busco, value, colour = Organism.Name)) + geom_point(size = 4) + scale_colour_manual(values = brewPalette(15)) + theme_bw() + labs(y = "Number of dispensable nodes missing only in that species", x = "Complete BUSCO % (genomic)", colour = "Species Name") + theme(text = element_text(size = 14))
 
 #Percentage of disp nodes per species where it is the only one missing
+res = NULL
 for (i in seq(0,18,1)) {value = as.numeric(system(paste("cat", paste0("../pggb_allcommunities/community", i, ".s5000/community", i ,".sorted.allSpecies.nodes.dispensable"), "| wc -l"), intern = TRUE)); comm = paste0("community",i); res = rbind(res, data.frame("community"= comm, value = value))}
 merge(nb_nodes_only_one_species_missing_all %>% reshape2::melt(id.vars = "rowname") %>% dplyr::rename("community" = "variable", "MyName" = "rowname"), res, by = "community") %>% mutate(perc = (value.x  * 100) / value.y) %>% left_join(chr_map) %>% left_join(sample_data[,c(3,16,17)]) %>% unique() %>% ggplot(aes(perc,Organism.Name, colour = chromosome)) + geom_point() + theme_bw() + scale_colour_manual(values = brewPalette(n = 19)) + facet_grid(clade~., space = "free", scales = "free") + labs(x = "Percentage of dispensable nodes missing only in this species", y = "") + theme(text = element_text(size = 14))
 
@@ -927,7 +841,7 @@ df %>% group_by(clade) %>% summarise(n_distinct(node))
 
 ```
 
-## 12. Order of disp/private/core nodes
+## 11. Order of disp/private/core nodes
 
 ```{r, fig.height=7, fig.width=15, echo=FALSE, warning=FALSE}
 #This is for one genome - this is run as a separate script 06_label_nodes_by_order_on_chr.R
@@ -964,12 +878,12 @@ df %>%
   geom_segment(linewidth = 7) +
   scale_color_manual(
     values = c(
-      private = "pink3",
-      dispensable = "darkblue",
-      core = "darkcyan"))
+      private = "#cc79a7",
+      dispensable = "orange",
+      core = "#0072b2",))
 ```
 
-## 13. TEs in private/disp/core
+## 12. TEs in private/disp/core
 
 ```{r, fig.height=7, fig.width=15, echo=FALSE, warning=FALSE}
 all_Tes = NULL

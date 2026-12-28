@@ -188,11 +188,11 @@ dev.off()
 
 ## Average coverage along chr
 
-```{r svs}
+```{r svs2}
 
 covsp3 = covsp %>% 
          group_by(species,bins,chromosome,id,Organism.Name,clade) %>% 
-         dplyr::summarise(cov = mean("mean(V3)"))
+         dplyr::summarise(cov = mean(`mean(V3)`))
 
 p3 = ggplot(covsp3[covsp3$clade %in% c("Balkan","Sicilian-Maltese","Western"),], 
        aes(id, cov, colour = factor(Organism.Name, levels = c("Podarcis gaigeae", "Podarcis melisellensis", "Podarcis erhardii", "Podarcis cretensis", "Podarcis filfolensis", "Podarcis raffonei", "Podarcis pityusensis", "Podarcis lilfordi", "Podarcis tiliguerta", "Podarcis bocagei", "Podarcis vaucheri","Podarcis liolepis", "Podarcis muralis nigriv.", "Podarcis muralis", "Podarcis siculus")))) + 
