@@ -338,6 +338,167 @@ kary_final <- bind_rows(
     .default = "acrocentrics"
 ))
 
+#Add inversions
+#Load INVs
+all_invs = read.delim("../INVERSIONS/inversions.syri.impg.mapc.filtered.clustered.0.9.txt")
+shared = all_invs[all_invs$is_singleton == "FALSE",] %>% 
+    dplyr::select("species","chr", "max_start" ,"min_end", "mean_length") %>% 
+    separate(species, into = c("species", "haplotype", "chr"), sep = "#") %>%
+    dplyr::select(1,3,4,5,6) %>% 
+    unique() %>% 
+    pivot_wider(names_from = species, values_from = mean_length) %>% 
+    replace(is.na(.),0) %>% mutate(across(c(4:17), ~ if_else(. > 0, 1,0))) %>%
+    mutate(N = rowSums(.[4:17])) 
+all_invs$shared_between_species = ""
+all_invs[paste0(all_invs$max_start, "-", all_invs$min_end) %in% paste0(shared[shared$N >1,]$max_start,"-",shared[shared$N >1,]$min_end),]$shared_between_species = "Yes"
+
+ref_species <- "rPodCre2.1#1"
+win_size    <- 10000 
+chr_len <- bed %>%
+  transmute(Chr, chr = sapply(str_split(Chr, "#"), .subset, 3), Start, End)
+windows <- bind_rows(lapply(seq_len(nrow(chr_len)), function(i) {
+  s <- seq(1, chr_len$End[i], by = win_size)
+  data.frame(chr = chr_len$chr[i], win_start = s,
+             win_end = pmin(s + win_size - 1, chr_len$End[i]))
+}))
+
+genomes <- all_invs %>%
+  transmute(Focal_genome = sapply(str_split(species_list, "#"), .subset, 1),
+            Focal_hap    = sapply(str_split(species_list, "#"), .subset, 2)) %>%
+  distinct()
+
+inv_coverage <- function(inv_df) {
+  invs <- inv_df %>%
+    transmute(chr = sapply(str_split(chr, "#"), .subset, 3),
+              Focal_genome = sapply(str_split(species_list, "#"), .subset, 1),
+              Focal_hap    = sapply(str_split(species_list, "#"), .subset, 2),
+              start = pmin(as.numeric(start), as.numeric(end)),
+              end   = pmax(as.numeric(start), as.numeric(end)))
+
+  ## Overlapping inversions of the same genome x haplotype are merged, so no bp
+  ## is counted twice
+  invs_merged <- invs %>%
+    arrange(Focal_genome, Focal_hap, chr, start) %>%
+    group_by(Focal_genome, Focal_hap, chr) %>%
+    mutate(grp = cumsum(start > lag(cummax(end), default = -Inf))) %>%
+    group_by(Focal_genome, Focal_hap, chr, grp) %>%
+    summarise(start = min(start), end = max(end), .groups = "drop")
+  cat("Inversions:", nrow(invs), " after merging overlaps:", nrow(invs_merged), "\n")
+
+  ## bp of each window covered by the genome's inversions
+  inv_win <- invs_merged %>%
+    semi_join(genomes, by = c("Focal_genome", "Focal_hap")) %>%
+    mutate(w1 = (start - 1) %/% win_size, w2 = (end - 1) %/% win_size) %>%
+    rowwise() %>%
+    reframe(Focal_genome, Focal_hap, chr, start, end, w = w1:w2) %>%
+    mutate(win_start = w * win_size + 1) %>%
+    inner_join(windows, by = c("chr", "win_start")) %>%
+    mutate(ov = pmin(end, win_end) - pmax(start, win_start) + 1) %>%
+    filter(ov > 0) %>%
+    group_by(Focal_genome, Focal_hap, chr, win_start) %>%
+    summarise(inv_bp = sum(ov), .groups = "drop")
+
+  inv_windows <- genomes %>%
+    cross_join(windows) %>%
+    left_join(inv_win, by = c("Focal_genome", "Focal_hap", "chr", "win_start")) %>%
+    mutate(inv_bp = coalesce(inv_bp, 0),
+           Species = ref_species) %>%
+    left_join(chr_len %>% select(chr, Start, End), by = "chr")
+
+
+  ## Step c: flip, add centromeres (as for repeats)
+  inv_windows <- reverse_chromosomes(
+    inv_windows,
+    chrs_to_reverse = chrs_to_flip,
+    species    = "Species",
+    chrom_col  = "chr",
+    start_col  = "win_start",
+    end_col    = "win_end"
+  )
+  inv_windows <- inv_windows %>%
+    mutate(start = pmin(win_start, win_end), end = pmax(win_start, win_end)) %>%
+    select(-win_start, -win_end)
+
+  inv_windows <- merge(
+    inv_windows, unique(centrs[, 1:4]),
+    by.x = c("Species", "chr"), by.y = c("Species", "Chr"),
+    all.x = TRUE
+  ) %>% unique()
+
+  has_centromere <- inv_windows %>% filter(!is.na(centromere_start))
+  no_centromere  <- inv_windows %>% filter(is.na(centromere_start))
+
+  inv_acros <- has_centromere %>%
+    mutate(cat = case_when(
+      start >= centromere_start & end <= centromere_end   ~ "within centromere",
+      start <  centromere_start & end <  centromere_start ~ "p-arm",
+      start >  centromere_end   & end >  centromere_end   ~ "q-arm",
+      .default = "borderline"
+    )) %>%
+    dplyr::select(-Start) %>%
+    group_by(Focal_genome, Focal_hap, chr, cat) %>%
+    mutate(total = case_when(
+      cat == "within centromere" ~ unique(centromere_end - centromere_start),
+      cat == "p-arm"             ~ unique(centromere_start),
+      cat == "q-arm"             ~ unique(End) - unique(centromere_end),
+      .default = NA_real_
+    )) %>%
+    ungroup() %>%
+    split(.$cat)
+  inv_acros$borderline <- NULL
+
+  inv_acros$`p-arm` <- bin_by_blocks(
+    inv_acros$`p-arm`,
+    group_cols = c("Focal_genome", "Focal_hap", "chr"),
+    total_col = "total", value_col = "inv_bp",
+    divisor = 25, labels = 1:25, normalize = TRUE
+  )
+  inv_acros$`q-arm` <- bin_by_blocks(
+    inv_acros$`q-arm`,
+    group_cols = c("Focal_genome", "Focal_hap", "chr"),
+    total_col = "total", value_col = "inv_bp",
+    divisor = 74, labels = 27:100, normalize = TRUE,
+    offset_col = "centromere_end"
+  )
+  inv_acros$`within centromere` <- inv_acros$`within centromere` %>%
+    mutate(block = as.character(26), blocks = total) %>%
+    group_by(Focal_genome, Focal_hap, chr, block, blocks) %>%
+    summarise(inv_bp = sum(inv_bp), .groups = "drop") %>%
+    mutate(inv_bp = inv_bp * 100 / as.numeric(blocks))
+
+  inv_rest <- bin_by_blocks(
+    no_centromere %>% dplyr::select(-Start, -centromere_start, -centromere_end),
+    group_cols = c("Focal_genome", "Focal_hap", "chr"),
+    total_col = "End", value_col = "inv_bp",
+    divisor = 100, labels = 1:100, normalize = TRUE
+  )
+
+  ## After normalize = TRUE, inv_bp holds % of the block inverted
+  inv_blocks <- bind_rows(inv_acros$`p-arm`, inv_acros$`q-arm`,
+                          inv_acros$`within centromere`, inv_rest) %>%
+    dplyr::rename(inv_pct = inv_bp) %>%
+    mutate(inv_pct = pmin(inv_pct, 100))   # last window of a block can overhang by < 1 window
+
+  summary(inv_blocks$inv_pct)
+  inv_blocks %>% group_by(Focal_genome, Focal_hap) %>%
+    summarise(blocks = n(), blocks_with_inv = sum(inv_pct > 0),
+              share = round(mean(inv_pct > 0), 3), mostly_inverted = sum(inv_pct >= 50),
+              .groups = "drop")
+
+  inv_blocks %>% select(Focal_genome, Focal_hap, chr, block, inv_pct)
+}
+
+cov_all     <- inv_coverage(all_invs)
+cov_shared  <- inv_coverage(filter(all_invs, shared_between_species == "Yes"))
+cov_private <- inv_coverage(filter(all_invs, shared_between_species != "Yes" |
+                                             is.na(shared_between_species)))
+inv_blocks <- cov_all %>%
+    left_join(cov_shared  %>% dplyr::rename(inv_pct_shared  = inv_pct),
+              by = c("Focal_genome", "Focal_hap", "chr", "block")) %>%
+    left_join(cov_private %>% dplyr::rename(inv_pct_private = inv_pct),
+              by = c("Focal_genome", "Focal_hap", "chr", "block")) %>%
+    mutate(across(c(inv_pct_shared, inv_pct_private), ~ coalesce(.x, 0)))
+
 #Recombination rate
 # Load
 # ---------------------------------------------------------------
@@ -482,157 +643,12 @@ recomb_final <- bind_rows(
   ))
 
 ordersp = sample_data %>% arrange(clade) %>% pull(MyName) %>% rev() 
-```
 
-Correlations:
-
-```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
-# =================================================================
-# STEP 1: Restrict to confirmed-centromere chromosomes, and tag 
-# each block with its arm (p-arm vs q-arm)
-# =================================================================
-arm_binned_combos <- has_centromere %>% 
-  distinct(Focal_genome, Focal_hap, Focal_chr)
-
-summary_repeats_for_corr <- summary_repeats_final %>%
-  semi_join(arm_binned_combos, by = c("Focal_genome", "Focal_hap", "Focal_chr")) %>%
-  filter(region == "acrocentrics", block %in% as.character(c(1:25, 27:100))) %>%
-  mutate(arm = if_else(as.numeric(block) <= 25, "p-arm", "q-arm"))
-
-# =================================================================
-# STEP 2: Merge
-# =================================================================
-kary_final <- kary_final %>%
-  mutate(chr = sapply(str_split(Chr, "#"), .subset, 3))
-
-combined <- summary_repeats_for_corr %>%
-  dplyr::rename(sample = Focal_genome, chr = Focal_chr) %>%
-  left_join(
-    recomb_final %>% dplyr::select(sample, chr, block, RecombRate),
-    by = c("sample", "chr", "block")
-  ) %>%
-  left_join(
-    kary_final %>% dplyr::select(chr, block, SVdensity),
-    by = c("chr", "block")
-  )
-
-# =================================================================
-# STEP 3: Compute correlations PER SAMPLE AND PER ARM
-# =================================================================
-compute_cor <- function(df, var1, var2, group_cols) {
-  df %>%
-    group_by(across(all_of(group_cols))) %>%
-    summarise(
-      n       = sum(complete.cases(across(all_of(c(var1, var2))))),
-      rho     = suppressWarnings(cor(.data[[var1]], .data[[var2]], method = "spearman", use = "complete.obs")),
-      p_value = tryCatch(
-        suppressWarnings(cor.test(.data[[var1]], .data[[var2]], method = "spearman")$p.value),
-        error = function(e) NA_real_
-      ),
-      .groups = "drop"
-    )
-}
-
-group_cols <- c("sample", "arm")
-
-cor_recomb_sv  <- compute_cor(combined, "RecombRate", "SVdensity",     group_cols) %>% mutate(comparison = "Recombination vs SV density")
-cor_recomb_rep <- compute_cor(combined, "RecombRate", "covered_bases", group_cols) %>% mutate(comparison = "Recombination vs Repeat density")
-cor_rep_sv     <- compute_cor(combined, "covered_bases", "SVdensity",  group_cols) %>% mutate(comparison = "Repeat density vs SV density")
-
-all_cors <- bind_rows(cor_recomb_sv, cor_recomb_rep, cor_rep_sv) %>%
-  group_by(comparison, arm) %>%                   # FDR-correct within each comparison x arm combo
-  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
-  ungroup() %>%
-  mutate(
-    sig_label = case_when(
-      p_adj < 0.001 ~ "p < 0.001",
-      p_adj < 0.01  ~ "p < 0.01",
-      p_adj < 0.05  ~ "p < 0.05",
-      TRUE          ~ "n.s."
-    )
-  )
-
-# =================================================================
-# STEP 4: Sanity checks
-# =================================================================
-setdiff(unique(summary_repeats_final$Focal_genome), unique(summary_repeats_for_corr$Focal_genome))
-all_cors %>% dplyr::select(sample, arm, comparison, n) %>% arrange(n)
-
-# =================================================================
-# STEP 5: Plot -- arm now shown as an additional facet dimension
-# =================================================================
-all_cors$sample <- factor(all_cors$sample, levels = ordersp)
-all_cors$comparison <- factor(all_cors$comparison, levels = c(
-  "Recombination vs SV density",
-  "Recombination vs Repeat density",
-  "Repeat density vs SV density"
-))
-all_cors$arm <- factor(all_cors$arm, levels = c("p-arm", "q-arm"))
-
-p <- ggplot(all_cors, aes(x = sample, y = rho, fill = sig_label)) +
-  geom_col() +
-  coord_flip() +
-  facet_grid(arm ~ comparison) +
-  scale_fill_manual(values = c(
-    "p < 0.001" = "#08519c",
-    "p < 0.01"  = "#3182bd",
-    "p < 0.05"  = "#9ecae1",
-    "n.s."      = "grey80"
-  )) +
-  labs(x = "Sample", y = expression(Spearman~rho), fill = "Significance (FDR-adj.)") +
-  theme_pub(base_size = 7)
-
-p
-ggsave("../Figures/pairwise_correlations_by_arm.pdf", p, width = 70, height = 135, units = "mm", dpi = 300)
-
-
-#another way:
-# Summary across species
+# Combine everything
 # ---------------------------------------------------------------
-cor_summary <- all_cors %>%
-  group_by(comparison, arm) %>%
-  summarise(
-    rho_min    = min(rho, na.rm = TRUE),
-    rho_max    = max(rho, na.rm = TRUE),
-    rho_median = median(rho, na.rm = TRUE),
-    n_species  = sum(!is.na(rho)),
-    n_sig      = sum(p_adj < 0.05, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(range_label = sprintf("%.2f to %.2f", rho_min, rho_max),
-         sig_label   = paste0(n_sig, "/", n_species, " sig."))
 
-cor_summary   # ranges for the text, e.g. "ρ = 0.40–0.60"
 
-# Plot: range across species, median, and individual species as points
-# ---------------------------------------------------------------
-p_range <- ggplot(cor_summary, aes(x = comparison)) +
-  geom_hline(yintercept = 0, linewidth = 0.3, colour = "grey60", linetype = "dashed") +
-  geom_point(data = all_cors,
-             aes(x = comparison, y = rho, alpha = p_adj < 0.05),
-             position = position_jitter(width = 0.08, height = 0, seed = 1),
-             size = 0.8, colour = "black", inherit.aes = FALSE) +
-  geom_linerange(aes(ymin = rho_min, ymax = rho_max), linewidth = 0.8, colour = "grey30") +
-  geom_point(aes(y = rho_median), size = 2.2, shape = 21,
-             fill = "white", colour = "black", stroke = 0.8) +
-  geom_text(aes(y = rho_max, label = sig_label), hjust = -0.2, size = 2) +
-  facet_grid(arm ~ .) +
-  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.25),
-                     labels = c(`TRUE` = "FDR < 0.05", `FALSE` = "n.s."), name = NULL) +
-  scale_y_continuous(expand = expansion(mult = c(0.05, 0.2))) +   # room for labels
-  coord_flip() +
-  labs(x = NULL, y = expression(Spearman~rho~"(range across species)")) +
-  theme_pub(base_size = 7) +
-  theme(legend.position = "bottom")
-
-p_range
-
-ggsave("../Figures/pairwise_correlations_by_arm.pdf", p_range + theme(axis.text.y = element_text(size = 8), strip.text = element_text(size = 9)), width = 131, height = 60, units = "mm", dpi = 300)
-```
-
-With phylogenetic discordance
-
-```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+chr_map = read.delim("../chromosome_sets/community.chr.map")
 tree <- read.tree("/groups/mpistaff/Zajac/genomes/pruned_tree.assembly_names.nwk")
 phylo_dist <- cophenetic.phylo(tree)
 distance_df <- as.data.frame(as.table(phylo_dist)) %>%
@@ -660,6 +676,8 @@ assign_block <- function(df, group_cols, total_col, position_col, divisor, label
     }) %>%
     ungroup()
 }
+
+#Phylogenetic discordance
 
 all_noncolinear = NULL
 for (i in seq(0,18,1)){
@@ -819,11 +837,183 @@ for (i in seq(0,18,1)){
   all_noncolinear = rbind(all_noncolinear,df)
 }
 
+```
+
+Correlations:
+
+#1. SVs, RecombRate, TEs
+
+```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+# =================================================================
+# STEP 1: Restrict to confirmed-centromere chromosomes, and tag 
+# each block with its arm (p-arm vs q-arm)
+# =================================================================
+arm_binned_combos <- has_centromere %>% 
+  distinct(Focal_genome, Focal_hap, Focal_chr)
+
+summary_repeats_for_corr <- summary_repeats_final %>%
+  semi_join(arm_binned_combos, by = c("Focal_genome", "Focal_hap", "Focal_chr")) %>%
+  filter(region == "acrocentrics", block %in% as.character(c(1:25, 27:100))) %>%
+  mutate(arm = if_else(as.numeric(block) <= 25, "p-arm", "q-arm"))
+
+# =================================================================
+# STEP 2: Merge
+# =================================================================
+kary_final <- kary_final %>%
+  mutate(chr = sapply(str_split(Chr, "#"), .subset, 3))
+
+combined <- summary_repeats_for_corr %>%
+  dplyr::rename(sample = Focal_genome, chr = Focal_chr) %>%
+  left_join(
+    recomb_final %>% dplyr::select(sample, chr, block, RecombRate),
+    by = c("sample", "chr", "block")
+  ) %>%
+  left_join(
+    kary_final %>% dplyr::select(chr, block, SVdensity),
+    by = c("chr", "block")
+  )
+
+# =================================================================
+# STEP 3: Compute correlations PER SAMPLE AND PER ARM
+# =================================================================
+compute_cor <- function(df, var1, var2, group_cols) {
+  df %>%
+    group_by(across(all_of(group_cols))) %>%
+    summarise(
+      n       = sum(complete.cases(across(all_of(c(var1, var2))))),
+      rho     = suppressWarnings(cor(.data[[var1]], .data[[var2]], method = "spearman", use = "complete.obs")),
+      p_value = tryCatch(
+        suppressWarnings(cor.test(.data[[var1]], .data[[var2]], method = "spearman")$p.value),
+        error = function(e) NA_real_
+      ),
+      .groups = "drop"
+    )
+}
+
+group_cols <- c("sample", "arm")
+
+cor_recomb_sv  <- compute_cor(combined, "RecombRate", "SVdensity",     group_cols) %>% mutate(comparison = "Recombination vs SV density")
+cor_recomb_rep <- compute_cor(combined, "RecombRate", "covered_bases", group_cols) %>% mutate(comparison = "Recombination vs Repeat density")
+cor_rep_sv     <- compute_cor(combined, "covered_bases", "SVdensity",  group_cols) %>% mutate(comparison = "Repeat density vs SV density")
+
+all_cors <- bind_rows(cor_recomb_sv, cor_recomb_rep, cor_rep_sv) %>%
+  group_by(comparison, arm) %>%                   # FDR-correct within each comparison x arm combo
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  mutate(
+    sig_label = case_when(
+      p_adj < 0.001 ~ "p < 0.001",
+      p_adj < 0.01  ~ "p < 0.01",
+      p_adj < 0.05  ~ "p < 0.05",
+      TRUE          ~ "n.s."
+    )
+  )
+
+# =================================================================
+# STEP 4: Sanity checks
+# =================================================================
+setdiff(unique(summary_repeats_final$Focal_genome), unique(summary_repeats_for_corr$Focal_genome))
+all_cors %>% dplyr::select(sample, arm, comparison, n) %>% arrange(n)
+
+# =================================================================
+# STEP 5: Plot -- arm now shown as an additional facet dimension
+# =================================================================
+all_cors$sample <- factor(all_cors$sample, levels = ordersp)
+all_cors$comparison <- factor(all_cors$comparison, levels = c(
+  "Recombination vs SV density",
+  "Recombination vs Repeat density",
+  "Repeat density vs SV density"
+))
+all_cors$arm <- factor(all_cors$arm, levels = c("p-arm", "q-arm"))
+
+p <- ggplot(all_cors, aes(x = sample, y = rho, fill = sig_label)) +
+  geom_col() +
+  coord_flip() +
+  facet_grid(arm ~ comparison) +
+  scale_fill_manual(values = c(
+    "p < 0.001" = "#08519c",
+    "p < 0.01"  = "#3182bd",
+    "p < 0.05"  = "#9ecae1",
+    "n.s."      = "grey80"
+  )) +
+  labs(x = "Sample", y = expression(Spearman~rho), fill = "Significance (FDR-adj.)") +
+  theme_pub(base_size = 7)
+
+p
+ggsave("../Figures/pairwise_correlations_by_arm.pdf", p, width = 70, height = 135, units = "mm", dpi = 300)
 
 
-combined2 = merge(combined, all_noncolinear %>% group_by(Focal_genome, Focal_hap, Focal_chr, block, window_description) %>% summarise(windows = n_distinct(Chromosome_Window_Start)) %>% group_by(Focal_genome, Focal_hap, Focal_chr, block)  %>% mutate(total = sum(windows)) %>% mutate(phylogenetically_discordant = windows*100/total) %>% filter(window_description == "phylogenetically_discordant") %>% dplyr::select(c(1:4,8)), by.x = c("sample" , "Focal_hap" ,"chr"  , "block"), by.y = c("Focal_genome" ,"Focal_hap", "Focal_chr", "block")) 
+# =================================================================
+# STEP 3: Recompute correlations PER SAMPLE AND PER ARM
+# =================================================================
+cor_summary <- all_cors %>%
+  group_by(comparison, arm) %>%
+  summarise(
+    rho_min    = min(rho, na.rm = TRUE),
+    rho_max    = max(rho, na.rm = TRUE),
+    rho_median = median(rho, na.rm = TRUE),
+    n_species  = sum(!is.na(rho)),
+    n_sig      = sum(p_adj < 0.05, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(range_label = sprintf("%.2f to %.2f", rho_min, rho_max),
+         sig_label   = paste0(n_sig, "/", n_species, " sig."))
+
+cor_summary   # ranges for the text, e.g. "ρ = 0.40–0.60"
+
+# =================================================================
+# STEP 5: Plot -- more elegantly
+# =================================================================
+p_range <- ggplot(cor_summary, aes(x = comparison)) +
+  geom_hline(yintercept = 0, linewidth = 0.3, colour = "grey60", linetype = "dashed") +
+  geom_point(data = all_cors,
+             aes(x = comparison, y = rho, alpha = p_adj < 0.05),
+             position = position_jitter(width = 0.08, height = 0, seed = 1),
+             size = 0.8, colour = "black", inherit.aes = FALSE) +
+  geom_linerange(aes(ymin = rho_min, ymax = rho_max), linewidth = 0.8, colour = "grey30") +
+  geom_point(aes(y = rho_median), size = 2.2, shape = 21,
+             fill = "white", colour = "black", stroke = 0.8) +
+  geom_text(aes(y = rho_max, label = sig_label), hjust = -0.2, size = 2) +
+  facet_grid(arm ~ .) +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.25),
+                     labels = c(`TRUE` = "FDR < 0.05", `FALSE` = "n.s."), name = NULL) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.2))) +   # room for labels
+  coord_flip() +
+  labs(x = NULL, y = expression(Spearman~rho~"(range across species)")) +
+  theme_pub(base_size = 7) +
+  theme(legend.position = "bottom")
+
+p_range
+
+ggsave("../Figures/pairwise_correlations_by_arm.pdf", p_range + theme(axis.text.y = element_text(size = 8), strip.text = element_text(size = 9)), width = 131, height = 60, units = "mm", dpi = 300)
+```
+
+#2. SVs, RecombRate, TEs, Phylogenetic discordance
+
+```{r setup, echo=FALSE, include=FALSE, warning=FALSE}
+
+# =================================================================
+# STEP 2: Merge with analysis above
+# =================================================================
+combined2 = merge(combined, 
+                  all_noncolinear %>% 
+                    group_by(Focal_genome, Focal_hap, Focal_chr, block, window_description) %>% 
+                    summarise(windows = n_distinct(Chromosome_Window_Start), 
+                              Shared_pct = mean(Shared_pct)) %>% 
+                    group_by(Focal_genome, Focal_hap, Focal_chr, block)  %>% 
+                    mutate(total = sum(windows)) %>%
+                    mutate(phylogenetically_discordant = windows*100/total) %>% 
+                    filter(window_description == "phylogenetically_discordant") %>% 
+                    dplyr::select(c(1:4,8)), 
+                  by.x = c("sample" , "Focal_hap" ,"chr"  , "block"), 
+                  by.y = c("Focal_genome" ,"Focal_hap", "Focal_chr", "block")) 
+
+#Select only species of interest
 combined2 = combined2[combined2$sample %in% c("rPodTil1", "rPodSic1", "rPodRaf1", "rPodFil1"),]
 
+# =================================================================
+# STEP 3: Compute correlations PER SAMPLE AND PER ARM
+# =================================================================
 cor_recomb_disc  <- compute_cor(combined2, "RecombRate", "phylogenetically_discordant", group_cols) %>% mutate(comparison = "Recombination vs Phylogenetic Discordance")
 cor_sv_disc  <- compute_cor(combined2, "SVdensity", "phylogenetically_discordant",     group_cols) %>% mutate(comparison = "SV density vs Phylogenetic Discordance")
 cor_te_disc  <- compute_cor(combined2, "covered_bases", "phylogenetically_discordant", group_cols) %>% mutate(comparison = "Repeat density vs Phylogenetic Discordance")
@@ -849,6 +1039,9 @@ all_cors$comparison <- factor(all_cors$comparison, levels = c(
 ))
 all_cors$arm <- factor(all_cors$arm, levels = c("p-arm", "q-arm"))
 
+# =================================================================
+# STEP 5: Plot 
+# =================================================================
 p <- ggplot(all_cors, aes(x = sample, y = rho, fill = sig_label)) +
   geom_col() +
   coord_flip() +
